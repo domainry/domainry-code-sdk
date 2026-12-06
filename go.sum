@@ -1,0 +1,6 @@
+github.com/domainry/domainry-foundation v0.2.39 h1:iwAO71BZuDGevYtjjGyhoH7uephzkB1zzpGKLHqC9VE=
+github.com/domainry/domainry-foundation v0.2.39/go.mod h1:v6xy71F8iujYjGxQ5OwfA3Rr0TcVzWi7hYcHPCPU8kk=
+github.com/domainry/domainry-identity-sdk v0.1.50 h1:NbMCQc59jUg3tFFKXmu/b89W+fwf0J0XStq/hxjLmmc=
+github.com/domainry/domainry-identity-sdk v0.1.50/go.mod h1:wZv4u1VUP3n7vlr0gbn2MF2qm++dwOPl/a+fSdT3dfM=
+github.com/domainry/domainry-orm v0.1.36 h1:b6j0jttPyt2z3GpmvTzS4kmEMFJ/z5tPehPZUpu75Ps=
+github.com/domainry/domainry-orm v0.1.36/go.mod h1:gB/ooN737tsBYHbeHqCpngEprvdvZKp0Zygtzv+IPJY=
