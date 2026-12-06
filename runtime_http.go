@@ -135,6 +135,7 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection worksp
 		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
+	request.Header.Set("Authorization", "Bearer "+connection.Relay.Ticket)
 	if accept != "" {
 		request.Header.Set("Accept", "application/x-ndjson")
 	}
@@ -231,9 +232,6 @@ func relayProxyURL(connection workspaceConnection) (string, error) {
 	}
 	endpoint.Path = path.Join(strings.TrimSuffix(endpoint.Path, "/"), "v1/proxy",
 		connection.WorkspaceID, connection.NodeID, connection.RuntimeID)
-	query := endpoint.Query()
-	query.Set("ticket", connection.Relay.Ticket)
-	endpoint.RawQuery = query.Encode()
 	return endpoint.String(), nil
 }
 
