@@ -1,6 +1,7 @@
-package codesdk
+package praxissdk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,122 +9,361 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	identitysdk "github.com/domainry/domainry-identity-sdk"
+	protocol "github.com/domainry/praxis-protocol/go/v9"
 )
 
 const (
-	Version              = "0.1.0"
-	consoleAudience      = identitysdk.ApplicationKey("domainry-console")
-	codeMessageResource  = identitysdk.ResourceType("console.code_messages")
-	maximumAccessBytes   = 2 << 20
-	maximumIdentifierLen = 256
+	Version = "0.2.0"
+
+	IdentityAudience           = "praxis-identity"
+	DelegationExchangeResource = "resource_delegation"
+	DelegationExchangeAction   = "exchange"
+	DelegationExchangePath     = "/praxis/service/resource-delegations/exchange"
+
+	ControlAudience          = "praxis-control"
+	RuntimeWorkspaceResource = "runtime_workspace"
+	RuntimeWorkspaceAction   = "operate"
+
+	MaximumDelegatedTokenTTL = 90 * time.Second
+
+	delegatedTokenRefreshMargin = 5 * time.Second
+	delegatedTokenClockSkew     = 30 * time.Second
+	defaultHTTPTimeout          = 30 * time.Second
+	maximumIdentifierLen        = 256
+	maximumTokenBytes           = 16 << 10
+	maximumExchangeBodyBytes    = 64 << 10
+	maximumControlRequestBytes  = 4 << 10
+	maximumControlResponseBytes = 2 << 20
 )
 
+var (
+	ErrInvalidConfig                       = errors.New("Praxis SDK configuration is invalid")
+	ErrDelegatedWorkspaceAccessUnavailable = errors.New("Praxis delegated Workspace access is unavailable")
+	ErrCrossWorkspaceAccess                = errors.New("requested Workspace does not match the delegated Workspace")
+	ErrInvalidDelegationResponse           = errors.New("Praxis Identity returned an invalid Resource Delegation response")
+
+	scopeIdentifierPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	authorizationRevisionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`)
+	errorCodePattern             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+)
+
+type Purpose string
+
+const (
+	PurposeAgentExecution       Purpose = "agent_execution"
+	PurposeAutomationExecution  Purpose = "automation_execution"
+	PurposeIntegrationExecution Purpose = "integration_execution"
+)
+
+func (purpose Purpose) Valid() bool {
+	switch purpose {
+	case PurposeAgentExecution, PurposeAutomationExecution, PurposeIntegrationExecution:
+		return true
+	default:
+		return false
+	}
+}
+
+type ServiceTokenRequest struct {
+	Audience string
+	Resource string
+	Action   string
+}
+
+type ServiceToken struct {
+	AccessToken string
+	ExpiresAt   time.Time
+}
+
+func (value ServiceToken) String() string {
+	return "ServiceToken{access_token:[redacted], expires_at:" + strconv.FormatInt(value.ExpiresAt.UnixMilli(), 10) + "}"
+}
+
+func (value ServiceToken) GoString() string { return value.String() }
+
+func (value ServiceToken) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
+
+type ServiceTokenProvider interface {
+	ServiceToken(ctx context.Context, request ServiceTokenRequest) (ServiceToken, error)
+}
+
+type ServiceTokenFunc func(ctx context.Context, request ServiceTokenRequest) (ServiceToken, error)
+
+func (function ServiceTokenFunc) ServiceToken(ctx context.Context, request ServiceTokenRequest) (ServiceToken, error) {
+	return function(ctx, request)
+}
+
+type DelegatedAccess struct {
+	AccessToken  string
+	TokenType    string
+	ExpiresAt    time.Time
+	DelegationID string
+	TenantID     string
+	UserID       string
+	WorkspaceID  string
+	Audience     string
+	Resource     string
+	Action       string
+	Purpose      Purpose
+}
+
+func (value DelegatedAccess) String() string {
+	return "DelegatedAccess{access_token:[redacted], token_type:" + strconv.Quote(value.TokenType) +
+		", expires_at:" + strconv.FormatInt(value.ExpiresAt.UnixMilli(), 10) +
+		", delegation_id:" + strconv.Quote(value.DelegationID) +
+		", workspace_id:" + strconv.Quote(value.WorkspaceID) +
+		", audience:" + strconv.Quote(value.Audience) +
+		", resource:" + strconv.Quote(value.Resource) +
+		", action:" + strconv.Quote(value.Action) +
+		", purpose:" + strconv.Quote(string(value.Purpose)) + "}"
+}
+
+func (value DelegatedAccess) GoString() string { return value.String() }
+
+func (value DelegatedAccess) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
+
+type DelegatedWorkspaceAccess struct {
+	Connection        protocol.WorkspaceConnection
+	AdmissionArtifact string
+}
+
+func (value DelegatedWorkspaceAccess) String() string {
+	return "DelegatedWorkspaceAccess{connection:" + value.Connection.String() + ", admission_artifact:[redacted]}"
+}
+
+func (value DelegatedWorkspaceAccess) GoString() string { return value.String() }
+
+func (value DelegatedWorkspaceAccess) Format(state fmt.State, _ rune) {
+	writeFormatted(state, value.String())
+}
+
+type WorkspaceAccessProvider interface {
+	WorkspaceAccess(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess) (DelegatedWorkspaceAccess, error)
+}
+
+type WorkspaceAccessFunc func(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess) (DelegatedWorkspaceAccess, error)
+
+func (function WorkspaceAccessFunc) WorkspaceAccess(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess) (DelegatedWorkspaceAccess, error) {
+	return function(ctx, workspace, access)
+}
+
+type SessionStatusProvider interface {
+	SessionStatus(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess, sessionID string) (SessionStatusResult, error)
+}
+
+type SessionStatusFunc func(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess, sessionID string) (SessionStatusResult, error)
+
+func (function SessionStatusFunc) SessionStatus(ctx context.Context, workspace protocol.Workspace, access DelegatedAccess, sessionID string) (SessionStatusResult, error) {
+	return function(ctx, workspace, access, sessionID)
+}
+
 type Config struct {
-	ConsoleEndpoint string
-	Identity        identitysdk.Factory
-	Application     identitysdk.ApplicationRef
-	Source          Source
-	HTTPClient      *http.Client
+	IdentityEndpoint string
+	ControlEndpoint  string
+	DelegationID     string
+	WorkspaceID      string
+	Purpose          Purpose
+	ServiceTokens    ServiceTokenProvider
+	WorkspaceAccess  WorkspaceAccessProvider
+	SessionStatus    SessionStatusProvider
+	HTTPClient       *http.Client
+	Now              func() time.Time
 }
 
 type Client struct {
-	console     *url.URL
-	identity    identitysdk.Factory
-	application identitysdk.ApplicationRef
-	source      Source
-	http        *http.Client
+	identityEndpoint *url.URL
+	controlEndpoint  *url.URL
+	delegationID     string
+	workspaceID      string
+	purpose          Purpose
+	serviceTokens    ServiceTokenProvider
+	workspaceAccess  WorkspaceAccessProvider
+	sessionStatus    SessionStatusProvider
+	http             *http.Client
+	now              func() time.Time
+
+	mutex           sync.Mutex
+	cachedDelegated *DelegatedAccess
 }
 
 func New(config Config) (*Client, error) {
-	endpoint, err := parseServiceEndpoint(config.ConsoleEndpoint)
+	identityEndpoint, err := parseServiceOrigin(config.IdentityEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("invalid Console endpoint: %w", err)
+		return nil, fmt.Errorf("%w: Identity %v", ErrInvalidConfig, err)
 	}
-	if config.Identity == nil {
-		return nil, errors.New("Identity factory is required")
+	controlEndpoint, err := parseServiceOrigin(config.ControlEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("%w: Control %v", ErrInvalidConfig, err)
 	}
-	if !config.Application.TenantID.Valid() || !config.Application.ApplicationKey.Valid() {
-		return nil, errors.New("Identity application scope is invalid")
+	delegationID, err := validScopeIdentifier(config.DelegationID, "Delegation")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
-	if !config.Source.valid() {
-		return nil, errors.New("code message source must be agent, automation, or integration")
+	workspaceID, err := validScopeIdentifier(config.WorkspaceID, "Workspace")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
-	baseHTTPClient := config.HTTPClient
-	if baseHTTPClient == nil {
-		baseHTTPClient = http.DefaultClient
+	purpose := Purpose(strings.TrimSpace(string(config.Purpose)))
+	if !purpose.Valid() {
+		return nil, fmt.Errorf("%w: Purpose must be agent_execution, automation_execution, or integration_execution", ErrInvalidConfig)
 	}
-	httpClient := &http.Client{
-		Transport: baseHTTPClient.Transport,
-		Jar:       baseHTTPClient.Jar,
-		Timeout:   baseHTTPClient.Timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	if config.ServiceTokens == nil {
+		return nil, fmt.Errorf("%w: service token provider is required", ErrInvalidConfig)
 	}
+
+	httpClient := cloneHardenedHTTPClient(config.HTTPClient)
+	now := config.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+
 	return &Client{
-		console: endpoint, identity: config.Identity, application: config.Application,
-		source: config.Source, http: httpClient,
+		identityEndpoint: identityEndpoint,
+		controlEndpoint:  controlEndpoint,
+		delegationID:     delegationID,
+		workspaceID:      workspaceID,
+		purpose:          purpose,
+		serviceTokens:    config.ServiceTokens,
+		workspaceAccess:  config.WorkspaceAccess,
+		sessionStatus:    config.SessionStatus,
+		http:             httpClient,
+		now:              now,
 	}, nil
 }
 
-func (client *Client) serviceAccess(ctx context.Context, workspaceID string) (serviceConversationAccess, error) {
-	workspaceID, err := validIdentifier(workspaceID, "Workspace")
+func (client *Client) DelegationID() string {
+	if client == nil {
+		return ""
+	}
+	return client.delegationID
+}
+
+func (client *Client) WorkspaceID() string {
+	if client == nil {
+		return ""
+	}
+	return client.workspaceID
+}
+
+func (client *Client) Purpose() Purpose {
+	if client == nil {
+		return ""
+	}
+	return client.purpose
+}
+
+func (client *Client) requireConfigured() error {
+	if client == nil || client.identityEndpoint == nil || client.controlEndpoint == nil ||
+		client.delegationID == "" || client.workspaceID == "" || !client.purpose.Valid() ||
+		client.serviceTokens == nil || client.http == nil || client.now == nil {
+		return ErrInvalidConfig
+	}
+	return nil
+}
+
+func (client *Client) requireDelegatedWorkspace(workspaceID string) (string, error) {
+	if err := client.requireConfigured(); err != nil {
+		return "", err
+	}
+	normalized, err := validScopeIdentifier(workspaceID, "Workspace")
 	if err != nil {
-		return serviceConversationAccess{}, err
+		return "", err
 	}
-	token, err := client.serviceToken(ctx)
+	if normalized != client.workspaceID {
+		return "", ErrCrossWorkspaceAccess
+	}
+	return normalized, nil
+}
+
+func (client *Client) serviceAccess(ctx context.Context, workspaceID string) (DelegatedWorkspaceAccess, error) {
+	if _, err := client.requireDelegatedWorkspace(workspaceID); err != nil {
+		return DelegatedWorkspaceAccess{}, err
+	}
+	if ctx == nil {
+		return DelegatedWorkspaceAccess{}, errors.New("context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return DelegatedWorkspaceAccess{}, err
+	}
+	access, err := client.delegatedAccess(ctx)
 	if err != nil {
-		return serviceConversationAccess{}, err
+		return DelegatedWorkspaceAccess{}, err
 	}
-	endpoint := *client.console
-	endpoint.Path = path.Join(strings.TrimSuffix(endpoint.Path, "/"), "console-code-messages/v1", string(client.source), "workspaces", workspaceID, "access")
-	endpoint.RawQuery = ""
-	endpoint.Fragment = ""
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	workspace, err := client.getWorkspaceWithAccess(ctx, access)
 	if err != nil {
-		return serviceConversationAccess{}, err
+		return DelegatedWorkspaceAccess{}, err
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Accept", "application/json")
-	response, err := client.http.Do(request)
+	if workspace.Status != protocol.WorkspaceReady || workspace.ActiveRuntimeID == nil || strings.TrimSpace(string(*workspace.ActiveRuntimeID)) == "" {
+		return DelegatedWorkspaceAccess{}, ErrDelegatedWorkspaceAccessUnavailable
+	}
+	if client.workspaceAccess == nil {
+		return DelegatedWorkspaceAccess{}, ErrDelegatedWorkspaceAccessUnavailable
+	}
+	resolved, err := client.workspaceAccess.WorkspaceAccess(ctx, workspace, access)
 	if err != nil {
-		return serviceConversationAccess{}, fmt.Errorf("request Console code message access: %w", err)
+		return DelegatedWorkspaceAccess{}, errors.New("Praxis delegated Workspace Runtime access failed")
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maximumAccessBytes+1))
-	if err != nil {
-		return serviceConversationAccess{}, fmt.Errorf("read Console code message access: %w", err)
+	if err := client.validateWorkspaceAccess(resolved, workspace, access); err != nil {
+		return DelegatedWorkspaceAccess{}, err
 	}
-	if len(body) > maximumAccessBytes {
-		return serviceConversationAccess{}, errors.New("Console code message access response is too large")
+	return resolved, nil
+}
+
+func (client *Client) validateWorkspaceAccess(resolved DelegatedWorkspaceAccess, workspace protocol.Workspace, access DelegatedAccess) error {
+	nowMillis := client.now().UTC().UnixMilli()
+	connection := resolved.Connection
+	if string(connection.WorkspaceID) != client.workspaceID {
+		return ErrCrossWorkspaceAccess
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		var failureBody struct {
-			Code string `json:"code"`
+	if workspace.ActiveRuntimeID == nil || connection.RuntimeID != *workspace.ActiveRuntimeID {
+		return errors.New("Runtime connection does not match the active Workspace Runtime")
+	}
+	if _, err := validScopeIdentifier(string(connection.RuntimeID), "Runtime"); err != nil {
+		return errors.New("Runtime connection returned an invalid Runtime ID")
+	}
+	if _, err := validScopeIdentifier(string(connection.NodeID), "Node"); err != nil {
+		return errors.New("Runtime connection returned an invalid Node ID")
+	}
+	if workspace.AssignedNodeID != nil && connection.NodeID != *workspace.AssignedNodeID {
+		return errors.New("Runtime connection does not match the assigned Workspace Node")
+	}
+	if _, err := parseServiceEndpoint(connection.Endpoint); err != nil {
+		return errors.New("Runtime connection returned an invalid Runtime endpoint")
+	}
+	if string(connection.Access.WorkspaceID) != client.workspaceID || connection.Access.Profile != protocol.WorkspaceAccessClientV1 {
+		return errors.New("Runtime connection returned invalid Workspace access scope")
+	}
+	if !validTokenString(connection.Access.Token) || int64(connection.Access.ExpiresAt) <= nowMillis {
+		return errors.New("Runtime connection returned empty or expired Runtime credentials")
+	}
+	if resolved.AdmissionArtifact != "" && !validTokenString(resolved.AdmissionArtifact) {
+		return errors.New("Runtime connection returned an invalid admission artifact")
+	}
+	if connection.Relay != nil {
+		if _, err := parseServiceEndpoint(connection.Relay.Endpoint); err != nil {
+			return errors.New("Runtime connection returned an invalid Relay endpoint")
 		}
-		_ = json.Unmarshal(body, &failureBody)
-		return serviceConversationAccess{}, &HTTPError{
-			Status: response.StatusCode, Code: strings.TrimSpace(failureBody.Code),
-			Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError,
+		if !validTokenString(connection.Relay.ConnectionTicket) || !validTokenString(connection.Relay.FrameKey) ||
+			int64(connection.Relay.ExpiresAt) <= nowMillis {
+			return errors.New("Runtime connection returned empty or expired Relay access")
+		}
+		scope := connection.Relay.Scope
+		if scope.RuntimeID != connection.RuntimeID || scope.NodeID != connection.NodeID ||
+			scope.TenantID != access.TenantID || scope.UserID != access.UserID {
+			return errors.New("Runtime connection Relay scope does not match the delegated Workspace")
 		}
 	}
-	var access serviceConversationAccess
-	if err := json.Unmarshal(body, &access); err != nil {
-		return serviceConversationAccess{}, errors.New("Console returned an invalid code message access response")
-	}
-	if err := client.validateAccess(access, workspaceID); err != nil {
-		return serviceConversationAccess{}, err
-	}
-	return access, nil
+	return nil
 }
 
 func (client *Client) GetSessionStatus(ctx context.Context, input SessionStatusRequest) (SessionStatusResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
 		return SessionStatusResult{}, err
 	}
@@ -131,144 +371,221 @@ func (client *Client) GetSessionStatus(ctx context.Context, input SessionStatusR
 	if err != nil {
 		return SessionStatusResult{}, err
 	}
-	token, err := client.serviceToken(ctx)
+	if ctx == nil {
+		return SessionStatusResult{}, errors.New("context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return SessionStatusResult{}, err
+	}
+	access, err := client.delegatedAccess(ctx)
 	if err != nil {
 		return SessionStatusResult{}, err
 	}
-	endpoint := *client.console
-	endpoint.Path = path.Join(strings.TrimSuffix(endpoint.Path, "/"), "console-code-messages/v1", string(client.source), "workspaces", workspaceID, "sessions", sessionID)
-	endpoint.RawQuery = ""
-	endpoint.Fragment = ""
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	workspace, err := client.getWorkspaceWithAccess(ctx, access)
 	if err != nil {
 		return SessionStatusResult{}, err
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Accept", "application/json")
-	response, err := client.http.Do(request)
+	if client.sessionStatus == nil {
+		return SessionStatusResult{}, ErrDelegatedWorkspaceAccessUnavailable
+	}
+	status, err := client.sessionStatus.SessionStatus(ctx, workspace, access, sessionID)
 	if err != nil {
-		return SessionStatusResult{}, fmt.Errorf("request Console code Session status: %w", err)
+		return SessionStatusResult{}, errors.New("Praxis Session status lookup failed")
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maximumAccessBytes+1))
-	if err != nil {
-		return SessionStatusResult{}, fmt.Errorf("read Console code Session status: %w", err)
-	}
-	if len(body) > maximumAccessBytes {
-		return SessionStatusResult{}, errors.New("Console code Session status response is too large")
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		var failureBody struct {
-			Code string `json:"code"`
-		}
-		_ = json.Unmarshal(body, &failureBody)
-		return SessionStatusResult{}, &HTTPError{
-			Status: response.StatusCode, Code: strings.TrimSpace(failureBody.Code),
-			Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= http.StatusInternalServerError,
-		}
-	}
-	var status struct {
-		ContractVersion string        `json:"contract_version"`
-		WorkspaceID     string        `json:"workspace_id"`
-		SessionID       string        `json:"session_id"`
-		Status          SessionStatus `json:"status"`
-		LastRunID       string        `json:"last_run_id"`
-		UpdatedAt       int64         `json:"updated_at"`
-		LastRunAt       *int64        `json:"last_run_at"`
-	}
-	if err := json.Unmarshal(body, &status); err != nil {
-		return SessionStatusResult{}, errors.New("Console returned an invalid code Session status response")
-	}
-	if status.ContractVersion != serviceConversationContractVersion || status.WorkspaceID != workspaceID || status.SessionID != sessionID {
-		return SessionStatusResult{}, errors.New("Console code Session status contract, Session, or Workspace does not match the request")
+	if status.WorkspaceID != workspaceID || status.SessionID != sessionID {
+		return SessionStatusResult{}, errors.New("Session status does not match the delegated Workspace or Session")
 	}
 	if status.Status != SessionActive && !status.Status.Terminal() {
-		return SessionStatusResult{}, errors.New("Console returned an invalid code Session status")
+		return SessionStatusResult{}, errors.New("Session status is invalid")
 	}
 	if status.LastRunID != "" {
 		status.LastRunID, err = validIdentifier(status.LastRunID, "Run")
 		if err != nil {
-			return SessionStatusResult{}, errors.New("Console returned an invalid code Session Run ID")
+			return SessionStatusResult{}, errors.New("Session status returned an invalid Run ID")
 		}
 	}
 	if status.UpdatedAt <= 0 || status.LastRunAt != nil && *status.LastRunAt <= 0 {
-		return SessionStatusResult{}, errors.New("Console returned invalid code Session timestamps")
+		return SessionStatusResult{}, errors.New("Session status returned invalid timestamps")
 	}
-	return SessionStatusResult{
-		WorkspaceID: workspaceID, SessionID: sessionID, Status: status.Status, LastRunID: status.LastRunID,
-		UpdatedAt: status.UpdatedAt, LastRunAt: status.LastRunAt,
-	}, nil
+	return status, nil
 }
 
-func (client *Client) serviceToken(ctx context.Context) (string, error) {
-	binding, err := client.identity.Open(ctx, client.application)
-	if err != nil {
-		return "", errors.New("Identity application-service binding is unavailable")
-	}
-	defer binding.Close(context.Background())
-	serviceBinding, ok := binding.(identitysdk.ApplicationServiceBinding)
-	if !ok || serviceBinding.ApplicationServices() == nil {
-		return "", errors.New("Identity application-service token exchange is unavailable")
-	}
-	token, err := serviceBinding.ApplicationServices().Exchange(ctx, identitysdk.ExchangeApplicationServiceTokenRequest{
-		Audience: consoleAudience,
-		Grants: []identitysdk.ApplicationServiceGrant{{
-			Resource: codeMessageResource,
-			Action:   identitysdk.Action(client.source),
-		}},
-	})
-	if err != nil {
-		return "", errors.New("Identity application-service token exchange failed")
-	}
-	if strings.TrimSpace(token.AccessToken) == "" || !token.ExpiresAt.After(time.Now()) {
-		return "", errors.New("Identity returned an unusable application-service token")
-	}
-	return token.AccessToken, nil
-}
-
-func (client *Client) validateAccess(access serviceConversationAccess, workspaceID string) error {
-	now := time.Now().UnixMilli()
-	if access.ContractVersion != serviceConversationContractVersion || access.Source != client.source || access.WorkspaceID != workspaceID {
-		return errors.New("Console code message access contract, source, or Workspace does not match the request")
-	}
-	connection := access.Connection
-	if connection.WorkspaceID != workspaceID {
-		return errors.New("Console returned a connection for another or incomplete Runtime")
-	}
-	if _, err := validIdentifier(connection.RuntimeID, "Runtime"); err != nil {
-		return errors.New("Console returned an invalid Runtime ID")
-	}
-	if _, err := validIdentifier(connection.NodeID, "Node"); err != nil {
-		return errors.New("Console returned an invalid Node ID")
-	}
-	if _, err := parseServiceEndpoint(connection.Endpoint); err != nil {
-		return errors.New("Console returned an invalid Runtime endpoint")
-	}
-	if strings.TrimSpace(connection.Access.Token) == "" || connection.Access.ExpiresAt <= now || strings.TrimSpace(access.ConversationContext.Token) == "" || access.ConversationContext.ExpiresAt <= now {
-		return errors.New("Console returned expired or empty Runtime credentials")
-	}
-	if connection.Relay != nil {
-		if _, err := parseServiceEndpoint(connection.Relay.Endpoint); err != nil || strings.TrimSpace(connection.Relay.Ticket) == "" || connection.Relay.ExpiresAt <= now {
-			return errors.New("Console returned invalid or expired Relay access")
+func cloneHardenedHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout: defaultHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
-	return nil
+	timeout := base.Timeout
+	if timeout == 0 {
+		timeout = defaultHTTPTimeout
+	}
+	return &http.Client{
+		Transport: base.Transport,
+		Jar:       nil,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func parseServiceOrigin(raw string) (*url.URL, error) {
+	endpoint, err := parseServiceEndpoint(raw)
+	if err != nil {
+		return nil, err
+	}
+	if endpoint.Path != "" && endpoint.Path != "/" {
+		return nil, errors.New("endpoint must be an HTTP(S) origin without path, credentials, query, or fragment")
+	}
+	endpoint.Path = ""
+	endpoint.RawPath = ""
+	return endpoint, nil
 }
 
 func parseServiceEndpoint(raw string) (*url.URL, error) {
-	endpoint, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || endpoint == nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Scheme != "http" && endpoint.Scheme != "https" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\t ") {
+		return nil, errors.New("endpoint must be an HTTP(S) origin without credentials, query, or fragment")
+	}
+	endpoint, err := url.Parse(trimmed)
+	if err != nil || endpoint == nil || endpoint.Host == "" || endpoint.Hostname() == "" ||
+		endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+		endpoint.Scheme != "http" && endpoint.Scheme != "https" || hasDotPathSegment(endpoint.Path) {
 		return nil, errors.New("endpoint must be an HTTP(S) origin without credentials, query, or fragment")
 	}
 	return endpoint, nil
 }
 
-func validIdentifier(value, name string) (string, error) {
+func hasDotPathSegment(value string) bool {
+	for _, segment := range strings.Split(value, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func validScopeIdentifier(value, name string) (string, error) {
 	value = strings.TrimSpace(value)
-	if value == "" || len(value) > maximumIdentifierLen || strings.ContainsAny(value, "/?#") {
+	if !scopeIdentifierPattern.MatchString(value) {
 		return "", fmt.Errorf("%s ID is invalid", name)
 	}
 	return value, nil
+}
+
+func validIdentifier(value, name string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > maximumIdentifierLen || strings.ContainsAny(value, "/?#\\% \t\r\n") ||
+		value == "." || value == ".." {
+		return "", fmt.Errorf("%s ID is invalid", name)
+	}
+	return value, nil
+}
+
+func validTokenString(token string) bool {
+	return token != "" && len(token) <= maximumTokenBytes && token == strings.TrimSpace(token) &&
+		!strings.ContainsAny(token, " \t\r\n")
+}
+
+func decodeStrictJSONNoDuplicates(content []byte, target any) error {
+	if len(content) == 0 || target == nil {
+		return errors.New("JSON payload is empty")
+	}
+	if err := rejectDuplicateJSONNames(content); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
+func rejectDuplicateJSONNames(content []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.UseNumber()
+	if err := consumeUniqueJSONValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON data")
+	}
+	return nil
+}
+
+func consumeUniqueJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, composite := token.(json.Delim)
+	if !composite {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		names := make(map[string]struct{})
+		for decoder.More() {
+			name, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			field, ok := name.(string)
+			if !ok {
+				return errors.New("invalid JSON object name")
+			}
+			if _, duplicate := names[field]; duplicate {
+				return errors.New("duplicate JSON object name")
+			}
+			names[field] = struct{}{}
+			if err := consumeUniqueJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim('}') {
+			return errors.New("invalid JSON object")
+		}
+	case '[':
+		for decoder.More() {
+			if err := consumeUniqueJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return errors.New("invalid JSON array")
+		}
+	default:
+		return errors.New("invalid JSON delimiter")
+	}
+	return nil
+}
+
+func safeErrorCode(body []byte) string {
+	var envelope struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return ""
+	}
+	candidate := strings.TrimSpace(envelope.Code)
+	if candidate == "" {
+		candidate = strings.TrimSpace(envelope.Error)
+	}
+	if !errorCodePattern.MatchString(candidate) {
+		return ""
+	}
+	return candidate
 }
 
 type HTTPError struct {
@@ -279,7 +596,19 @@ type HTTPError struct {
 
 func (failure *HTTPError) Error() string {
 	if failure.Code != "" {
-		return fmt.Sprintf("Console code message request failed with HTTP status %d (%s)", failure.Status, failure.Code)
+		return fmt.Sprintf("Praxis service request failed with HTTP status %d (%s)", failure.Status, failure.Code)
 	}
-	return fmt.Sprintf("Console code message request failed with HTTP status %d", failure.Status)
+	return fmt.Sprintf("Praxis service request failed with HTTP status %d", failure.Status)
+}
+
+type CommandRejectedError struct {
+	CommandID protocol.CommandID
+	Code      protocol.RejectionCode
+}
+
+func (failure *CommandRejectedError) Error() string {
+	if failure.Code != "" {
+		return fmt.Sprintf("Praxis Workspace command was rejected (%s)", failure.Code)
+	}
+	return "Praxis Workspace command was rejected"
 }

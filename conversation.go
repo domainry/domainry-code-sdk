@@ -1,4 +1,4 @@
-package codesdk
+package praxissdk
 
 import (
 	"bufio"
@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	protocol "github.com/domainry/praxis-protocol/go/v9"
 )
 
 const (
@@ -20,7 +22,7 @@ const (
 )
 
 func (client *Client) NewSession(ctx context.Context, input NewSessionRequest) (NewSessionResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
 		return NewSessionResult{}, err
 	}
@@ -46,22 +48,25 @@ func (client *Client) NewSession(ctx context.Context, input NewSessionRequest) (
 }
 
 func (client *Client) Prompt(ctx context.Context, input PromptRequest) (PromptResult, error) {
-	workspaceID, sessionID, messageID, err := validateMessageIdentity(input.WorkspaceID, input.SessionID, input.MessageID)
+	workspaceID, sessionID, messageID, err := client.validateMessageIdentity(input.WorkspaceID, input.SessionID, input.MessageID)
 	if err != nil {
 		return PromptResult{}, err
 	}
-	if err := validateContent(input.Content); err != nil {
+	blocks, err := validateContent(input.Content)
+	if err != nil {
 		return PromptResult{}, err
 	}
 	access, err := client.serviceAccess(ctx, workspaceID)
 	if err != nil {
 		return PromptResult{}, err
 	}
-	var accepted conversationRunAccepted
+	var accepted protocol.ConversationRunAccepted
 	err = client.runtimeJSON(ctx, access.Connection, http.MethodPost,
 		conversationRunsPath(workspaceID, sessionID),
-		submitConversationPromptRequest{
-			MessageID: messageID, ConversationContext: access.ConversationContext.Token, Content: input.Content,
+		protocol.SubmitConversationPromptRequest{
+			MessageID:         messageID,
+			AdmissionArtifact: optionalString(access.AdmissionArtifact),
+			Content:           blocks,
 		}, &accepted)
 	if err != nil {
 		return PromptResult{}, err
@@ -69,12 +74,13 @@ func (client *Client) Prompt(ctx context.Context, input PromptRequest) (PromptRe
 	if err := validateAcceptedRun(accepted, workspaceID, sessionID, "", messageID); err != nil {
 		return PromptResult{}, err
 	}
+	runID := string(accepted.RunID)
 	result := PromptResult{
-		WorkspaceID: workspaceID, SessionID: sessionID, RunID: accepted.RunID, MessageID: messageID,
+		WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, MessageID: messageID,
 		Status: RunQueued,
 	}
-	projection := assistantProjection{sessionID: sessionID, runID: accepted.RunID}
-	run, waitErr := client.waitForRun(ctx, access.Connection, workspaceID, sessionID, accepted.RunID, &projection)
+	projection := assistantProjection{sessionID: sessionID, runID: runID}
+	run, waitErr := client.waitForRun(ctx, access.Connection, workspaceID, sessionID, runID, &projection)
 	if run.Status != "" {
 		result.Status = run.Status
 	}
@@ -89,7 +95,7 @@ func (client *Client) Prompt(ctx context.Context, input PromptRequest) (PromptRe
 }
 
 func (client *Client) Steer(ctx context.Context, input SteerRequest) (SteerResult, error) {
-	workspaceID, sessionID, messageID, err := validateMessageIdentity(input.WorkspaceID, input.SessionID, input.MessageID)
+	workspaceID, sessionID, messageID, err := client.validateMessageIdentity(input.WorkspaceID, input.SessionID, input.MessageID)
 	if err != nil {
 		return SteerResult{}, err
 	}
@@ -97,19 +103,22 @@ func (client *Client) Steer(ctx context.Context, input SteerRequest) (SteerResul
 	if err != nil {
 		return SteerResult{}, err
 	}
-	if err := validateContent(input.Content); err != nil {
+	blocks, err := validateContent(input.Content)
+	if err != nil {
 		return SteerResult{}, err
 	}
 	access, err := client.serviceAccess(ctx, workspaceID)
 	if err != nil {
 		return SteerResult{}, err
 	}
-	var accepted conversationRunAccepted
+	var accepted protocol.ConversationRunAccepted
 	err = client.runtimeJSON(ctx, access.Connection, http.MethodPost,
 		conversationRunPath(workspaceID, sessionID, runID)+"/steer",
-		steerConversationRunRequest{
-			MessageID: messageID, ConversationContext: access.ConversationContext.Token,
-			ExpectedRunID: runID, Content: input.Content,
+		protocol.SteerConversationRunRequest{
+			MessageID:         messageID,
+			AdmissionArtifact: optionalString(access.AdmissionArtifact),
+			ExpectedRunID:     protocol.RunID(runID),
+			Content:           blocks,
 		}, &accepted)
 	if err != nil {
 		return SteerResult{}, err
@@ -121,7 +130,7 @@ func (client *Client) Steer(ctx context.Context, input SteerRequest) (SteerResul
 }
 
 func (client *Client) Stop(ctx context.Context, input StopRequest) (StopResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -133,6 +142,10 @@ func (client *Client) Stop(ctx context.Context, input StopRequest) (StopResult, 
 	if err != nil {
 		return StopResult{}, err
 	}
+	commandID, err := validScopeIdentifier(input.CommandID, "Command")
+	if err != nil {
+		return StopResult{}, err
+	}
 	reason := strings.TrimSpace(input.Reason)
 	if reason == "" {
 		return StopResult{}, errors.New("Stop reason is required")
@@ -141,10 +154,10 @@ func (client *Client) Stop(ctx context.Context, input StopRequest) (StopResult, 
 	if err != nil {
 		return StopResult{}, err
 	}
-	var run runtimeRun
+	var run protocol.Run
 	err = client.runtimeJSON(ctx, access.Connection, http.MethodPost,
 		conversationRunPath(workspaceID, sessionID, runID)+"/stop",
-		stopConversationRunRequest{Reason: reason}, &run)
+		protocol.StopConversationRunRequest{CommandID: protocol.CommandID(commandID), Reason: reason}, &run)
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -155,7 +168,7 @@ func (client *Client) Stop(ctx context.Context, input StopRequest) (StopResult, 
 }
 
 func (client *Client) GetRun(ctx context.Context, input RunRequest) (RunResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -179,7 +192,7 @@ func (client *Client) GetRun(ctx context.Context, input RunRequest) (RunResult, 
 }
 
 func (client *Client) LoadSession(ctx context.Context, input LoadSessionRequest) (LoadSessionResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
 		return LoadSessionResult{}, err
 	}
@@ -203,7 +216,7 @@ func (client *Client) LoadSession(ctx context.Context, input LoadSessionRequest)
 	if err != nil {
 		return LoadSessionResult{}, err
 	}
-	if !run.Status.Terminal() {
+	if !IsTerminalRunStatus(run.Status) {
 		return LoadSessionResult{}, &RunNotTerminalError{Status: run.Status}
 	}
 	projection := assistantProjection{sessionID: sessionID, runID: expectedRunID}
@@ -223,60 +236,60 @@ func (client *Client) LoadSession(ctx context.Context, input LoadSessionRequest)
 	}, nil
 }
 
-func (client *Client) GetDeliveryEvidence(ctx context.Context, input DeliveryEvidenceRequest) (DeliveryEvidenceResult, error) {
-	workspaceID, err := validIdentifier(input.WorkspaceID, "Workspace")
+func (client *Client) GetExecutionEvidence(ctx context.Context, input ExecutionEvidenceRequest) (ExecutionEvidenceResult, error) {
+	workspaceID, err := client.requireDelegatedWorkspace(input.WorkspaceID)
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
 	sessionID, err := validIdentifier(input.SessionID, "Session")
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
 	expectedRunID, err := validIdentifier(input.ExpectedRunID, "Run")
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
 	status, err := client.requireTerminalSessionRun(ctx, workspaceID, sessionID, expectedRunID)
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
 	access, err := client.serviceAccess(ctx, workspaceID)
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
-	var evidence DeliveryEvidenceResult
+	var evidence ExecutionEvidenceResult
 	err = client.runtimeJSON(ctx, access.Connection, http.MethodGet,
-		conversationRunPath(workspaceID, sessionID, expectedRunID)+"/delivery-evidence", nil, &evidence)
+		conversationRunPath(workspaceID, sessionID, expectedRunID)+"/execution-evidence", nil, &evidence)
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
-	if err := validateDeliveryEvidence(evidence, workspaceID, sessionID, expectedRunID); err != nil {
-		return DeliveryEvidenceResult{}, err
+	if err := validateExecutionEvidence(evidence, workspaceID, sessionID, expectedRunID); err != nil {
+		return ExecutionEvidenceResult{}, err
 	}
 	confirmed, err := client.requireTerminalSessionRun(ctx, workspaceID, sessionID, expectedRunID)
 	if err != nil {
-		return DeliveryEvidenceResult{}, err
+		return ExecutionEvidenceResult{}, err
 	}
 	if confirmed.Status != status.Status || confirmed.UpdatedAt != status.UpdatedAt || !sameOptionalTimestamp(confirmed.LastRunAt, status.LastRunAt) {
-		return DeliveryEvidenceResult{}, errors.New("authoritative Session status changed while delivery evidence was collected")
+		return ExecutionEvidenceResult{}, errors.New("authoritative Session status changed while execution facts were collected")
 	}
-	if evidence.RunStatus == DeliveryRunFailed && confirmed.Status != SessionFailed && confirmed.Status != SessionClosed ||
-		evidence.RunStatus != DeliveryRunFailed && confirmed.Status != SessionIdle && confirmed.Status != SessionClosed {
-		return DeliveryEvidenceResult{}, errors.New("Runtime Run status does not match the authoritative Session status")
+	if evidence.RunStatus == ExecutionRunFailed && confirmed.Status != SessionFailed && confirmed.Status != SessionClosed ||
+		evidence.RunStatus != ExecutionRunFailed && confirmed.Status != SessionIdle && confirmed.Status != SessionClosed {
+		return ExecutionEvidenceResult{}, errors.New("Runtime Run status does not match the authoritative Session status")
 	}
 	return evidence, nil
 }
 
-func (client *Client) waitForRun(ctx context.Context, connection workspaceConnection, workspaceID, sessionID, runID string, projection *assistantProjection) (runtimeRun, error) {
+func (client *Client) waitForRun(ctx context.Context, connection protocol.WorkspaceConnection, workspaceID, sessionID, runID string, projection *assistantProjection) (protocol.Run, error) {
 	query := url.Values{"afterSequence": {"0"}}
 	response, err := client.runtimeRequest(ctx, connection, http.MethodGet,
 		workspaceEventsPath(workspaceID)+"/stream?"+query.Encode(), "text/event-stream", nil)
 	if err != nil {
-		return runtimeRun{WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, Status: RunQueued}, err
+		return protocol.Run{WorkspaceID: protocol.WorkspaceID(workspaceID), SessionID: protocol.SessionID(sessionID), RunID: protocol.RunID(runID), Status: RunQueued}, err
 	}
 	defer response.Body.Close()
 	if err := requireRuntimeSuccess(response); err != nil {
-		return runtimeRun{WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, Status: RunQueued}, err
+		return protocol.Run{WorkspaceID: protocol.WorkspaceID(workspaceID), SessionID: protocol.SessionID(sessionID), RunID: protocol.RunID(runID), Status: RunQueued}, err
 	}
 	reader := bufio.NewReader(response.Body)
 	var eventType string
@@ -284,19 +297,22 @@ func (client *Client) waitForRun(ctx context.Context, connection workspaceConnec
 	for {
 		line, readErr := readBoundedLine(reader, maximumEventBytes)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return runtimeRun{WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, Status: projection.status}, readErr
+			return protocol.Run{WorkspaceID: protocol.WorkspaceID(workspaceID), SessionID: protocol.SessionID(sessionID), RunID: protocol.RunID(runID), Status: projection.status}, readErr
 		}
 		if line == "" {
 			if eventType == "error" {
-				return runtimeRun{WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, Status: projection.status}, errors.New(strings.TrimSpace(data.String()))
+				return protocol.Run{WorkspaceID: protocol.WorkspaceID(workspaceID), SessionID: protocol.SessionID(sessionID), RunID: protocol.RunID(runID), Status: projection.status}, errors.New("Runtime event stream reported an error")
 			}
 			if eventType == "workspace_event" && data.Len() != 0 {
-				var event workspaceEvent
-				if err := json.Unmarshal([]byte(data.String()), &event); err != nil {
-					return runtimeRun{}, errors.New("Runtime returned an invalid Workspace event")
+				var event protocol.WorkspaceEvent
+				if err := protocol.DecodeStrict([]byte(data.String()), &event); err != nil {
+					return protocol.Run{}, errors.New("Runtime returned an invalid Workspace event")
+				}
+				if string(event.WorkspaceID) != workspaceID {
+					return protocol.Run{}, errors.New("Runtime returned a Workspace event for another Workspace")
 				}
 				projection.observe(event)
-				if projection.status.Terminal() {
+				if IsTerminalRunStatus(projection.status) {
 					return client.getRuntimeRun(ctx, connection, workspaceID, sessionID, runID)
 				}
 			}
@@ -313,34 +329,34 @@ func (client *Client) waitForRun(ctx context.Context, connection workspaceConnec
 					data.WriteByte('\n')
 				}
 				if data.Len()+len(value) > maximumEventBytes {
-					return runtimeRun{}, errors.New("Runtime Workspace event is too large")
+					return protocol.Run{}, errors.New("Runtime Workspace event is too large")
 				}
 				data.WriteString(value)
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
-			return runtimeRun{WorkspaceID: workspaceID, SessionID: sessionID, RunID: runID, Status: projection.status}, errors.New("Runtime event stream closed before the Run became terminal")
+			return protocol.Run{WorkspaceID: protocol.WorkspaceID(workspaceID), SessionID: protocol.SessionID(sessionID), RunID: protocol.RunID(runID), Status: projection.status}, errors.New("Runtime event stream closed before the Run became terminal")
 		}
 	}
 }
 
-func (client *Client) replayRunEvents(ctx context.Context, connection workspaceConnection, workspaceID string, projection *assistantProjection) error {
+func (client *Client) replayRunEvents(ctx context.Context, connection protocol.WorkspaceConnection, workspaceID string, projection *assistantProjection) error {
 	var after uint64
 	for {
 		query := url.Values{"afterSequence": {strconv.FormatUint(after, 10)}, "limit": {"1000"}}
-		var batch workspaceEventBatch
+		var batch protocol.WorkspaceEventBatch
 		if err := client.runtimeJSON(ctx, connection, http.MethodGet,
 			workspaceEventsPath(workspaceID)+"?"+query.Encode(), nil, &batch); err != nil {
 			return err
 		}
-		if batch.WorkspaceID != workspaceID || batch.LastSequence < after {
+		if string(batch.WorkspaceID) != workspaceID || uint64(batch.LastSequence) < after {
 			return errors.New("Runtime returned an invalid Workspace event batch")
 		}
 		for _, event := range batch.Events {
-			if event.Sequence <= after {
+			if string(event.WorkspaceID) != workspaceID || uint64(event.Sequence) <= after {
 				return errors.New("Runtime returned out-of-order Workspace events")
 			}
-			after = event.Sequence
+			after = uint64(event.Sequence)
 			projection.observe(event)
 		}
 		if !batch.HasMore {
@@ -352,19 +368,19 @@ func (client *Client) replayRunEvents(ctx context.Context, connection workspaceC
 	}
 }
 
-func (client *Client) getRuntimeRun(ctx context.Context, connection workspaceConnection, workspaceID, sessionID, runID string) (runtimeRun, error) {
-	var run runtimeRun
+func (client *Client) getRuntimeRun(ctx context.Context, connection protocol.WorkspaceConnection, workspaceID, sessionID, runID string) (protocol.Run, error) {
+	var run protocol.Run
 	if err := client.runtimeJSON(ctx, connection, http.MethodGet, conversationRunPath(workspaceID, sessionID, runID), nil, &run); err != nil {
-		return runtimeRun{}, err
+		return protocol.Run{}, err
 	}
 	if err := validateRuntimeRun(run, workspaceID, sessionID, runID); err != nil {
-		return runtimeRun{}, err
+		return protocol.Run{}, err
 	}
 	return run, nil
 }
 
-func validateMessageIdentity(workspaceID, sessionID, messageID string) (string, string, string, error) {
-	workspaceID, err := validIdentifier(workspaceID, "Workspace")
+func (client *Client) validateMessageIdentity(workspaceID, sessionID, messageID string) (string, string, string, error) {
+	workspaceID, err := client.requireDelegatedWorkspace(workspaceID)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -379,19 +395,19 @@ func validateMessageIdentity(workspaceID, sessionID, messageID string) (string, 
 	return workspaceID, sessionID, messageID, nil
 }
 
-func validateAcceptedRun(accepted conversationRunAccepted, workspaceID, sessionID, expectedRunID, messageID string) error {
-	if accepted.WorkspaceID != workspaceID || accepted.SessionID != sessionID || accepted.MessageID != messageID {
+func validateAcceptedRun(accepted protocol.ConversationRunAccepted, workspaceID, sessionID, expectedRunID, messageID string) error {
+	if string(accepted.WorkspaceID) != workspaceID || string(accepted.SessionID) != sessionID || accepted.MessageID != messageID {
 		return errors.New("Runtime accepted a Run for another Workspace, Session, or Message")
 	}
-	runID, err := validIdentifier(accepted.RunID, "Run")
+	runID, err := validIdentifier(string(accepted.RunID), "Run")
 	if err != nil || expectedRunID != "" && runID != expectedRunID {
 		return errors.New("Runtime accepted an invalid or unexpected Run")
 	}
 	return nil
 }
 
-func validateRuntimeRun(run runtimeRun, workspaceID, sessionID, runID string) error {
-	if run.WorkspaceID != workspaceID || run.SessionID != sessionID || run.RunID != runID {
+func validateRuntimeRun(run protocol.Run, workspaceID, sessionID, runID string) error {
+	if string(run.WorkspaceID) != workspaceID || string(run.SessionID) != sessionID || string(run.RunID) != runID {
 		return errors.New("Runtime returned another Workspace, Session, or Run")
 	}
 	switch run.Status {
@@ -402,11 +418,19 @@ func validateRuntimeRun(run runtimeRun, workspaceID, sessionID, runID string) er
 	}
 }
 
-func publicRun(run runtimeRun) RunResult {
+func publicRun(run protocol.Run) RunResult {
 	return RunResult{
-		WorkspaceID: run.WorkspaceID, SessionID: run.SessionID, RunID: run.RunID,
-		Status: run.Status, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, Error: run.Error,
+		WorkspaceID: string(run.WorkspaceID), SessionID: string(run.SessionID), RunID: string(run.RunID),
+		Status: run.Status, StartedAt: unixMillisPointer(run.StartedAt), FinishedAt: unixMillisPointer(run.FinishedAt), Error: run.Error,
 	}
+}
+
+func unixMillisPointer(value *protocol.UnixMillis) *int64 {
+	if value == nil {
+		return nil
+	}
+	converted := int64(*value)
+	return &converted
 }
 
 func stopReason(status RunStatus) string {
@@ -423,7 +447,7 @@ func stopReason(status RunStatus) string {
 }
 
 func conversationSessionsPath(workspaceID string) string {
-	return "/domainry/v1/workspaces/" + url.PathEscape(workspaceID) + "/sessions"
+	return "/praxis/v1/workspaces/" + url.PathEscape(workspaceID) + "/sessions"
 }
 
 func conversationRunsPath(workspaceID, sessionID string) string {
@@ -435,7 +459,7 @@ func conversationRunPath(workspaceID, sessionID, runID string) string {
 }
 
 func workspaceEventsPath(workspaceID string) string {
-	return "/domainry/v1/workspaces/" + url.PathEscape(workspaceID) + "/events"
+	return "/praxis/v1/workspaces/" + url.PathEscape(workspaceID) + "/events"
 }
 
 type createConversationSessionRequest struct {
@@ -448,59 +472,6 @@ type runtimeConversationSession struct {
 	SessionID   string `json:"sessionId"`
 }
 
-type submitConversationPromptRequest struct {
-	MessageID           string         `json:"messageId"`
-	ConversationContext string         `json:"conversationContext"`
-	Content             []ContentBlock `json:"content"`
-}
-
-type steerConversationRunRequest struct {
-	MessageID           string         `json:"messageId"`
-	ConversationContext string         `json:"conversationContext"`
-	ExpectedRunID       string         `json:"expectedRunId"`
-	Content             []ContentBlock `json:"content"`
-}
-
-type stopConversationRunRequest struct {
-	Reason string `json:"reason"`
-}
-
-type conversationRunAccepted struct {
-	WorkspaceID string `json:"workspaceId"`
-	SessionID   string `json:"sessionId"`
-	RunID       string `json:"runId"`
-	MessageID   string `json:"messageId"`
-}
-
-type runtimeRun struct {
-	RunID       string    `json:"runId"`
-	WorkspaceID string    `json:"workspaceId"`
-	SessionID   string    `json:"sessionId"`
-	Status      RunStatus `json:"status"`
-	StartedAt   *int64    `json:"startedAt"`
-	FinishedAt  *int64    `json:"finishedAt"`
-	Error       *RunError `json:"error"`
-}
-
-type workspaceEventBatch struct {
-	WorkspaceID  string           `json:"workspaceId"`
-	Events       []workspaceEvent `json:"events"`
-	LastSequence uint64           `json:"lastSequence"`
-	HasMore      bool             `json:"hasMore"`
-}
-
-type workspaceEvent struct {
-	WorkspaceID string             `json:"workspaceId"`
-	Sequence    uint64             `json:"sequence"`
-	SessionID   *string            `json:"sessionId"`
-	Data        workspaceEventData `json:"data"`
-}
-
-type workspaceEventData struct {
-	Event   string          `json:"event"`
-	Payload json.RawMessage `json:"payload"`
-}
-
 type assistantProjection struct {
 	sessionID string
 	runID     string
@@ -510,33 +481,22 @@ type assistantProjection struct {
 	truncated bool
 }
 
-func (projection *assistantProjection) observe(event workspaceEvent) {
-	if event.SessionID == nil || *event.SessionID != projection.sessionID {
+func (projection *assistantProjection) observe(event protocol.WorkspaceEvent) {
+	if event.SessionID == nil || string(*event.SessionID) != projection.sessionID {
 		return
 	}
-	switch event.Data.Event {
-	case "run_created":
-		var run runtimeRun
-		if json.Unmarshal(event.Data.Payload, &run) == nil && run.RunID == projection.runID {
+	switch event.Data.Kind() {
+	case protocol.WorkspaceEventRunCreated:
+		if run, ok := event.Data.RunCreated(); ok && string(run.RunID) == projection.runID {
 			projection.status = run.Status
 		}
-	case "run_status_changed":
-		var changed struct {
-			RunID   string    `json:"runId"`
-			Current RunStatus `json:"current"`
-		}
-		if json.Unmarshal(event.Data.Payload, &changed) == nil && changed.RunID == projection.runID {
+	case protocol.WorkspaceEventRunStatusChanged:
+		if changed, ok := event.Data.RunStatusChanged(); ok && string(changed.RunID) == projection.runID {
 			projection.status = changed.Current
 		}
-	case "agent_session_update":
-		var update struct {
-			RunID  string `json:"runId"`
-			Update struct {
-				MediaType string          `json:"mediaType"`
-				Body      json.RawMessage `json:"body"`
-			} `json:"update"`
-		}
-		if json.Unmarshal(event.Data.Payload, &update) != nil || update.RunID != projection.runID || update.Update.MediaType != "application/vnd.domainry.goose.message+json" {
+	case protocol.WorkspaceEventAgentSessionUpdate:
+		update, ok := decodeAgentSessionUpdate(event.Data)
+		if !ok || string(update.RunID) != projection.runID || update.Update.MediaType != "application/vnd.domainry.goose.message+json" {
 			return
 		}
 		var message struct {
@@ -570,6 +530,21 @@ func (projection *assistantProjection) observe(event workspaceEvent) {
 			}
 		}
 	}
+}
+
+func decodeAgentSessionUpdate(data protocol.WorkspaceEventData) (protocol.AgentSessionUpdate, bool) {
+	raw, err := data.MarshalJSON()
+	if err != nil {
+		return protocol.AgentSessionUpdate{}, false
+	}
+	var envelope struct {
+		Event   protocol.WorkspaceEventKind `json:"event"`
+		Payload protocol.AgentSessionUpdate `json:"payload"`
+	}
+	if err := protocol.DecodeStrict(raw, &envelope); err != nil || envelope.Event != protocol.WorkspaceEventAgentSessionUpdate {
+		return protocol.AgentSessionUpdate{}, false
+	}
+	return envelope.Payload, true
 }
 
 func (projection *assistantProjection) append(value string) {
@@ -630,15 +605,15 @@ func (client *Client) requireTerminalSessionRun(ctx context.Context, workspaceID
 	return status, nil
 }
 
-func validateDeliveryEvidence(evidence DeliveryEvidenceResult, workspaceID, sessionID, runID string) error {
-	if evidence.ContractVersion != deliveryEvidenceContractVersion || evidence.WorkspaceID != workspaceID || evidence.SessionID != sessionID || evidence.RunID != runID {
-		return errors.New("Runtime delivery evidence contract, Workspace, Session, or Run does not match the request")
+func validateExecutionEvidence(evidence ExecutionEvidenceResult, workspaceID, sessionID, runID string) error {
+	if evidence.ContractVersion != executionEvidenceContractVersion || evidence.WorkspaceID != workspaceID || evidence.SessionID != sessionID || evidence.RunID != runID {
+		return errors.New("Runtime execution evidence contract, Workspace, Session, or Run does not match the request")
 	}
-	if evidence.RunStatus != DeliveryRunCompleted && evidence.RunStatus != DeliveryRunFailed && evidence.RunStatus != DeliveryRunCancelled {
-		return errors.New("Runtime returned an invalid delivery evidence Run status")
+	if evidence.RunStatus != ExecutionRunCompleted && evidence.RunStatus != ExecutionRunFailed && evidence.RunStatus != ExecutionRunCancelled {
+		return errors.New("Runtime returned an invalid execution evidence Run status")
 	}
 	if evidence.ObservedAt <= 0 || evidence.Repository.Clean != (evidence.Repository.ObservedChangeCount == 0) {
-		return errors.New("Runtime returned inconsistent repository delivery evidence")
+		return errors.New("Runtime returned inconsistent repository execution facts")
 	}
 	if err := validateOptionalBoundedText(evidence.Repository.Branch, "repository branch", 512); err != nil {
 		return err
@@ -646,28 +621,22 @@ func validateDeliveryEvidence(evidence DeliveryEvidenceResult, workspaceID, sess
 	if evidence.Repository.Head != "" && !validGitCommit(evidence.Repository.Head) {
 		return errors.New("Runtime returned an invalid repository HEAD")
 	}
-	if err := validatePullRequestEvidence(evidence.PullRequest); err != nil {
+	if err := validatePullRequestObservation(evidence.PullRequest); err != nil {
 		return err
-	}
-	if evidence.Tests.VerificationStatus != EvidenceNotVerified || evidence.Deployment.VerificationStatus != EvidenceNotVerified || evidence.Release.VerificationStatus != EvidenceNotVerified {
-		return errors.New("Runtime claimed delivery evidence without an authoritative source receipt")
 	}
 	return nil
 }
 
-func validatePullRequestEvidence(evidence PullRequestDeliveryEvidenceStatus) error {
+func validatePullRequestObservation(evidence PullRequestObservation) error {
 	if evidence.Provider != "github" {
-		return errors.New("Runtime returned an unsupported pull request evidence provider")
+		return errors.New("Runtime returned an unsupported pull request observation provider")
 	}
-	if evidence.VerificationStatus == EvidenceNotVerified && evidence.PullRequest == nil {
+	if evidence.PullRequest == nil {
 		return nil
-	}
-	if evidence.VerificationStatus != EvidenceVerified || evidence.PullRequest == nil {
-		return errors.New("Runtime returned inconsistent pull request delivery evidence")
 	}
 	pullRequest := evidence.PullRequest
 	if pullRequest.Number == 0 || pullRequest.State != "OPEN" && pullRequest.State != "CLOSED" && pullRequest.State != "MERGED" {
-		return errors.New("Runtime returned invalid pull request delivery evidence")
+		return errors.New("Runtime returned invalid pull request execution facts")
 	}
 	if err := validateOptionalBoundedText(pullRequest.Title, "pull request title", 1024); err != nil || pullRequest.Title == "" {
 		return errors.New("Runtime returned invalid pull request title")

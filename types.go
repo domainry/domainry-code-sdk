@@ -1,147 +1,129 @@
-package codesdk
+package praxissdk
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
+
+	protocol "github.com/domainry/praxis-protocol/go/v9"
 )
 
-const serviceConversationContractVersion = "domainry-console-service-conversation-v1"
+const executionEvidenceContractVersion = "praxis-code-execution-evidence-v1"
 
-const deliveryEvidenceContractVersion = "domainry-code-delivery-evidence-v1"
-
-type Source string
+type RunStatus = protocol.RunStatus
 
 const (
-	// SourceAgent identifies a concrete business Agent service. It does not
-	// identify the generic domainry-agent framework or define Agent routing.
-	SourceAgent       Source = "agent"
-	SourceAutomation  Source = "automation"
-	SourceIntegration Source = "integration"
+	RunQueued        RunStatus = protocol.RunQueued
+	RunRunning       RunStatus = protocol.RunRunning
+	RunAwaitingInput RunStatus = protocol.RunAwaitingInput
+	RunCompleted     RunStatus = protocol.RunCompleted
+	RunFailed        RunStatus = protocol.RunFailed
+	RunCancelled     RunStatus = protocol.RunCancelled
 )
 
-func (source Source) valid() bool {
-	switch source {
-	case SourceAgent, SourceAutomation, SourceIntegration:
+func IsTerminalRunStatus(status RunStatus) bool {
+	switch status {
+	case RunCompleted, RunFailed, RunCancelled:
 		return true
 	default:
 		return false
 	}
 }
 
-type runtimeAccess struct {
-	Token     string `json:"token"`
-	ExpiresAt int64  `json:"expiresAt"`
-}
-
-type relayAccess struct {
-	Endpoint  string `json:"endpoint"`
-	Ticket    string `json:"ticket"`
-	ExpiresAt int64  `json:"expiresAt"`
-}
-
-type workspaceConnection struct {
-	WorkspaceID string        `json:"workspaceId"`
-	RuntimeID   string        `json:"runtimeId"`
-	NodeID      string        `json:"nodeId"`
-	Endpoint    string        `json:"endpoint"`
-	Access      runtimeAccess `json:"access"`
-	Relay       *relayAccess  `json:"relay,omitempty"`
-}
-
-type serviceConversationAccess struct {
-	ContractVersion     string              `json:"contract_version"`
-	WorkspaceID         string              `json:"workspace_id"`
-	Source              Source              `json:"source"`
-	Connection          workspaceConnection `json:"connection"`
-	ConversationContext runtimeAccess       `json:"conversation_context"`
-}
+type RunError = protocol.RunError
 
 type ContentBlock struct {
-	raw json.RawMessage
+	block protocol.ConversationContentBlock
+	valid bool
 }
 
+func (ContentBlock) String() string { return "ContentBlock{raw:[redacted]}" }
+
+func (value ContentBlock) GoString() string { return value.String() }
+
+func (value ContentBlock) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
+
 func Text(text string) ContentBlock {
-	raw, _ := json.Marshal(struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}{Type: "text", Text: text})
-	return ContentBlock{raw: raw}
+	return ContentBlock{block: protocol.NewConversationText(text), valid: true}
 }
 
 func Image(mimeType, base64Data string) ContentBlock {
-	raw, _ := json.Marshal(struct {
-		Type     string `json:"type"`
-		MimeType string `json:"mimeType"`
-		Data     string `json:"data"`
-	}{Type: "image", MimeType: mimeType, Data: base64Data})
-	return ContentBlock{raw: raw}
+	return ContentBlock{block: protocol.NewConversationImage(mimeType, base64Data), valid: true}
 }
 
 func ResourceLink(name, uri string) ContentBlock {
-	raw, _ := json.Marshal(struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
-		URI  string `json:"uri"`
-	}{Type: "resource_link", Name: name, URI: uri})
-	return ContentBlock{raw: raw}
+	return ContentBlock{block: protocol.NewConversationResourceLink(name, uri), valid: true}
 }
 
 func EmbeddedTextResource(uri, mimeType, text string) ContentBlock {
-	raw, _ := json.Marshal(struct {
-		Type     string `json:"type"`
-		Resource any    `json:"resource"`
-	}{
-		Type: "resource",
-		Resource: struct {
-			URI      string `json:"uri"`
-			MimeType string `json:"mimeType,omitempty"`
-			Text     string `json:"text"`
-		}{URI: uri, MimeType: mimeType, Text: text},
-	})
-	return ContentBlock{raw: raw}
+	var optionalMime *string
+	if mimeType != "" {
+		copied := mimeType
+		optionalMime = &copied
+	}
+	return ContentBlock{
+		block: protocol.NewConversationResource(protocol.ConversationTextResource{
+			URI:      uri,
+			MimeType: optionalMime,
+			Text:     text,
+		}),
+		valid: true,
+	}
 }
 
 func RawContentBlock(raw json.RawMessage) (ContentBlock, error) {
 	if len(raw) == 0 || !json.Valid(raw) {
 		return ContentBlock{}, errors.New("Conversation content block must be valid JSON")
 	}
-	var header struct {
-		Type string `json:"type"`
+	var decoded protocol.ConversationContentBlock
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return ContentBlock{}, errors.New("Conversation content block is not a valid protocol block")
 	}
-	if err := json.Unmarshal(raw, &header); err != nil || strings.TrimSpace(header.Type) == "" {
-		return ContentBlock{}, errors.New("Conversation content block must be an object with a type")
-	}
-	return ContentBlock{raw: bytes.Clone(raw)}, nil
+	return ContentBlock{block: decoded, valid: true}, nil
 }
 
 func (block ContentBlock) MarshalJSON() ([]byte, error) {
-	if len(block.raw) == 0 || !json.Valid(block.raw) {
+	if !block.valid {
 		return nil, errors.New("Conversation content block is empty or invalid")
 	}
-	return bytes.Clone(block.raw), nil
+	return block.block.MarshalJSON()
 }
 
-func validateContent(content []ContentBlock) error {
+func (block ContentBlock) protocolBlock() (protocol.ConversationContentBlock, error) {
+	if !block.valid {
+		return protocol.ConversationContentBlock{}, errors.New("Conversation content block is empty or invalid")
+	}
+	if _, err := block.block.MarshalJSON(); err != nil {
+		return protocol.ConversationContentBlock{}, errors.New("Conversation content block is empty or invalid")
+	}
+	return block.block, nil
+}
+
+func validateContent(content []ContentBlock) ([]protocol.ConversationContentBlock, error) {
 	if len(content) == 0 {
-		return errors.New("Conversation content is required")
+		return nil, errors.New("Conversation content is required")
 	}
-	for _, block := range content {
-		if _, err := block.MarshalJSON(); err != nil {
-			return err
+	blocks := make([]protocol.ConversationContentBlock, len(content))
+	for index, block := range content {
+		converted, err := block.protocolBlock()
+		if err != nil {
+			return nil, err
 		}
+		blocks[index] = converted
 	}
-	return nil
+	return blocks, nil
 }
 
 func ContentFingerprint(content []ContentBlock) (string, error) {
-	if err := validateContent(content); err != nil {
+	blocks, err := validateContent(content)
+	if err != nil {
 		return "", err
 	}
-	encoded, err := json.Marshal(content)
+	encoded, err := json.Marshal(blocks)
 	if err != nil {
 		return "", err
 	}
@@ -165,6 +147,15 @@ type PromptRequest struct {
 	Content     []ContentBlock
 }
 
+func (value PromptRequest) String() string {
+	return "PromptRequest{workspace_id:" + strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) +
+		", message_id:" + strconv.Quote(value.MessageID) + ", content:[redacted]}"
+}
+
+func (value PromptRequest) GoString() string { return value.String() }
+
+func (value PromptRequest) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
+
 type PromptResult struct {
 	WorkspaceID        string
 	SessionID          string
@@ -177,25 +168,15 @@ type PromptResult struct {
 	OutputTruncated    bool
 }
 
-type RunStatus string
-
-const (
-	RunQueued        RunStatus = "queued"
-	RunRunning       RunStatus = "running"
-	RunAwaitingInput RunStatus = "awaiting_input"
-	RunCompleted     RunStatus = "completed"
-	RunFailed        RunStatus = "failed"
-	RunCancelled     RunStatus = "cancelled"
-)
-
-func (status RunStatus) Terminal() bool {
-	switch status {
-	case RunCompleted, RunFailed, RunCancelled:
-		return true
-	default:
-		return false
-	}
+func (value PromptResult) String() string {
+	return "PromptResult{workspace_id:" + strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) +
+		", run_id:" + strconv.Quote(value.RunID) + ", message_id:" + strconv.Quote(value.MessageID) + ", status:" +
+		strconv.Quote(string(value.Status)) + ", assistant_text:[redacted], output_truncated:" + strconv.FormatBool(value.OutputTruncated) + "}"
 }
+
+func (value PromptResult) GoString() string { return value.String() }
+
+func (value PromptResult) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
 
 type RunRequest struct {
 	WorkspaceID string
@@ -213,12 +194,6 @@ type RunResult struct {
 	Error       *RunError
 }
 
-type RunError struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
-}
-
 type LoadSessionRequest struct {
 	WorkspaceID   string
 	SessionID     string
@@ -234,6 +209,16 @@ type LoadSessionResult struct {
 	AssistantText      string
 	OutputTruncated    bool
 }
+
+func (value LoadSessionResult) String() string {
+	return "LoadSessionResult{workspace_id:" + strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) +
+		", run_id:" + strconv.Quote(value.RunID) + ", status:" + strconv.Quote(string(value.Status)) +
+		", assistant_text:[redacted], output_truncated:" + strconv.FormatBool(value.OutputTruncated) + "}"
+}
+
+func (value LoadSessionResult) GoString() string { return value.String() }
+
+func (value LoadSessionResult) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
 
 type SessionStatus string
 
@@ -267,35 +252,39 @@ type SessionStatusResult struct {
 	LastRunAt   *int64
 }
 
-type DeliveryRunStatus string
+type ExecutionRunStatus string
 
 const (
-	DeliveryRunCompleted DeliveryRunStatus = "completed"
-	DeliveryRunFailed    DeliveryRunStatus = "failed"
-	DeliveryRunCancelled DeliveryRunStatus = "cancelled"
+	ExecutionRunCompleted ExecutionRunStatus = "completed"
+	ExecutionRunFailed    ExecutionRunStatus = "failed"
+	ExecutionRunCancelled ExecutionRunStatus = "cancelled"
 )
 
-type EvidenceVerificationStatus string
-
-const (
-	EvidenceVerified    EvidenceVerificationStatus = "verified"
-	EvidenceNotVerified EvidenceVerificationStatus = "not_verified"
-)
-
-type DeliveryEvidenceRequest struct {
+type ExecutionEvidenceRequest struct {
 	WorkspaceID   string
 	SessionID     string
 	ExpectedRunID string
 }
 
-type RepositoryDeliveryEvidence struct {
+type RepositoryExecutionFact struct {
 	Branch              string `json:"branch,omitempty"`
 	Head                string `json:"head,omitempty"`
 	Clean               bool   `json:"clean"`
 	ObservedChangeCount uint32 `json:"observedChangeCount"`
 }
 
-type PullRequestDeliveryEvidence struct {
+func (value RepositoryExecutionFact) String() string {
+	return "RepositoryExecutionFact{branch:[redacted], head:[redacted], clean:" + strconv.FormatBool(value.Clean) +
+		", observed_change_count:" + strconv.FormatUint(uint64(value.ObservedChangeCount), 10) + "}"
+}
+
+func (value RepositoryExecutionFact) GoString() string { return value.String() }
+
+func (value RepositoryExecutionFact) Format(state fmt.State, _ rune) {
+	writeFormatted(state, value.String())
+}
+
+type PullRequestExecutionFact struct {
 	Number      uint64 `json:"number"`
 	Title       string `json:"title"`
 	State       string `json:"state"`
@@ -305,28 +294,44 @@ type PullRequestDeliveryEvidence struct {
 	BaseRefName string `json:"baseRefName"`
 }
 
-type PullRequestDeliveryEvidenceStatus struct {
-	VerificationStatus EvidenceVerificationStatus   `json:"verificationStatus"`
-	Provider           string                       `json:"provider"`
-	PullRequest        *PullRequestDeliveryEvidence `json:"pullRequest,omitempty"`
+func (value PullRequestExecutionFact) String() string {
+	return "PullRequestExecutionFact{number:" + strconv.FormatUint(value.Number, 10) + ", title:[redacted], state:" +
+		strconv.Quote(value.State) + ", url:[redacted], is_draft:" + strconv.FormatBool(value.IsDraft) + ", refs:[redacted]}"
 }
 
-type DeliveryEvidenceCheck struct {
-	VerificationStatus EvidenceVerificationStatus `json:"verificationStatus"`
+func (value PullRequestExecutionFact) GoString() string { return value.String() }
+
+func (value PullRequestExecutionFact) Format(state fmt.State, _ rune) {
+	writeFormatted(state, value.String())
 }
 
-type DeliveryEvidenceResult struct {
-	ContractVersion string                            `json:"contractVersion"`
-	WorkspaceID     string                            `json:"workspaceId"`
-	SessionID       string                            `json:"sessionId"`
-	RunID           string                            `json:"runId"`
-	RunStatus       DeliveryRunStatus                 `json:"runStatus"`
-	ObservedAt      int64                             `json:"observedAt"`
-	Repository      RepositoryDeliveryEvidence        `json:"repository"`
-	PullRequest     PullRequestDeliveryEvidenceStatus `json:"pullRequest"`
-	Tests           DeliveryEvidenceCheck             `json:"tests"`
-	Deployment      DeliveryEvidenceCheck             `json:"deployment"`
-	Release         DeliveryEvidenceCheck             `json:"release"`
+type PullRequestObservation struct {
+	Provider    string                    `json:"provider"`
+	PullRequest *PullRequestExecutionFact `json:"pullRequest,omitempty"`
+}
+
+type ExecutionEvidenceResult struct {
+	ContractVersion string                  `json:"contractVersion"`
+	WorkspaceID     string                  `json:"workspaceId"`
+	SessionID       string                  `json:"sessionId"`
+	RunID           string                  `json:"runId"`
+	RunStatus       ExecutionRunStatus      `json:"runStatus"`
+	ObservedAt      int64                   `json:"observedAt"`
+	Repository      RepositoryExecutionFact `json:"repository"`
+	PullRequest     PullRequestObservation  `json:"pullRequest"`
+}
+
+func (value ExecutionEvidenceResult) String() string {
+	return "ExecutionEvidenceResult{contract_version:" + strconv.Quote(value.ContractVersion) + ", workspace_id:" +
+		strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) + ", run_id:" +
+		strconv.Quote(value.RunID) + ", run_status:" + strconv.Quote(string(value.RunStatus)) + ", observed_at:" +
+		strconv.FormatInt(value.ObservedAt, 10) + ", repository:" + value.Repository.String() + ", pull_request:[redacted]}"
+}
+
+func (value ExecutionEvidenceResult) GoString() string { return value.String() }
+
+func (value ExecutionEvidenceResult) Format(state fmt.State, _ rune) {
+	writeFormatted(state, value.String())
 }
 
 type SteerRequest struct {
@@ -336,6 +341,16 @@ type SteerRequest struct {
 	MessageID     string
 	Content       []ContentBlock
 }
+
+func (value SteerRequest) String() string {
+	return "SteerRequest{workspace_id:" + strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) +
+		", expected_run_id:" + strconv.Quote(value.ExpectedRunID) + ", message_id:" + strconv.Quote(value.MessageID) +
+		", content:[redacted]}"
+}
+
+func (value SteerRequest) GoString() string { return value.String() }
+
+func (value SteerRequest) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
 
 type SteerResult struct {
 	WorkspaceID string
@@ -348,12 +363,34 @@ type StopRequest struct {
 	WorkspaceID string
 	SessionID   string
 	RunID       string
+	CommandID   string
 	Reason      string
 }
+
+func (value StopRequest) String() string {
+	return "StopRequest{workspace_id:" + strconv.Quote(value.WorkspaceID) + ", session_id:" + strconv.Quote(value.SessionID) +
+		", run_id:" + strconv.Quote(value.RunID) + ", command_id:" + strconv.Quote(value.CommandID) + ", reason:[redacted]}"
+}
+
+func (value StopRequest) GoString() string { return value.String() }
+
+func (value StopRequest) Format(state fmt.State, _ rune) { writeFormatted(state, value.String()) }
 
 type StopResult struct {
 	WorkspaceID string
 	SessionID   string
 	RunID       string
 	Status      RunStatus
+}
+
+func optionalString(value string) *string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
+func writeFormatted(state fmt.State, value string) {
+	_, _ = state.Write([]byte(value))
 }

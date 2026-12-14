@@ -1,4 +1,4 @@
-package codesdk
+package praxissdk
 
 import (
 	"crypto/aes"
@@ -10,7 +10,7 @@ import (
 	"fmt"
 )
 
-var relayKeyContext = []byte("domainry-relay-v1\x00")
+var relayKeyContext = []byte("praxis-relay-http-v1\x00")
 
 func relayKey(token string) []byte {
 	material := make([]byte, 0, len(relayKeyContext)+len(token))
@@ -65,5 +65,5 @@ func relayGCM(key []byte) (cipher.AEAD, error) {
 }
 
 func relayAdditionalData(direction string, sequence uint64) []byte {
-	return []byte(fmt.Sprintf("domainry-relay-v1:%s:%d", direction, sequence))
+	return []byte(fmt.Sprintf("praxis-relay-http-v1:%s:%d", direction, sequence))
 }

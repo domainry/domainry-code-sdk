@@ -1,10 +1,5 @@
-module github.com/domainry/domainry-code-sdk
+module github.com/domainry/praxis-sdk
 
-go 1.26.0
+go 1.27.4
 
-require github.com/domainry/domainry-identity-sdk v0.1.50
-
-require (
-	github.com/domainry/domainry-foundation v0.2.39 // indirect
-	github.com/domainry/domainry-orm v0.1.36 // indirect
-)
+require github.com/domainry/praxis-protocol/go/v9 v9.6.0

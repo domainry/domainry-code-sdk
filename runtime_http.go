@@ -1,4 +1,4 @@
-package codesdk
+package praxissdk
 
 import (
 	"bufio"
@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
+
+	protocol "github.com/domainry/praxis-protocol/go/v9"
 )
 
 const (
@@ -28,7 +30,7 @@ type runtimeHTTPResponse struct {
 	Route       string
 }
 
-func (client *Client) runtimeJSON(ctx context.Context, connection workspaceConnection, method, requestPath string, input, output any) error {
+func (client *Client) runtimeJSON(ctx context.Context, connection protocol.WorkspaceConnection, method, requestPath string, input, output any) error {
 	var body []byte
 	var err error
 	if input != nil {
@@ -55,13 +57,13 @@ func (client *Client) runtimeJSON(ctx context.Context, connection workspaceConne
 	if output == nil || len(bytes.TrimSpace(encoded)) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(encoded, output); err != nil {
+	if err := protocol.DecodeStrict(encoded, output); err != nil {
 		return errors.New("Runtime returned an invalid JSON response")
 	}
 	return nil
 }
 
-func (client *Client) runtimeRequest(ctx context.Context, connection workspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
+func (client *Client) runtimeRequest(ctx context.Context, connection protocol.WorkspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
 	if err := validateRuntimeRequest(method, requestPath); err != nil {
 		return nil, err
 	}
@@ -79,7 +81,7 @@ func (client *Client) runtimeRequest(ctx context.Context, connection workspaceCo
 	return relay, nil
 }
 
-func (client *Client) directRuntimeRequest(ctx context.Context, connection workspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
+func (client *Client) directRuntimeRequest(ctx context.Context, connection protocol.WorkspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
 	endpoint, err := runtimeURL(connection.Endpoint, requestPath)
 	if err != nil {
 		return nil, err
@@ -105,7 +107,7 @@ func (client *Client) directRuntimeRequest(ctx context.Context, connection works
 	}, nil
 }
 
-func (client *Client) relayRuntimeRequest(ctx context.Context, connection workspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
+func (client *Client) relayRuntimeRequest(ctx context.Context, connection protocol.WorkspaceConnection, method, requestPath, accept string, body []byte) (*runtimeHTTPResponse, error) {
 	if connection.Relay == nil {
 		return nil, errors.New("Workspace Runtime Relay access is unavailable")
 	}
@@ -122,7 +124,8 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection worksp
 	if err != nil {
 		return nil, err
 	}
-	sealed, err := sealRelayFrame(relayKey(connection.Access.Token), "client-http", 0, plaintext)
+	key := relayKey(connection.Relay.FrameKey)
+	sealed, err := sealRelayFrame(key, "client-http", 0, plaintext)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +138,7 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection worksp
 		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/octet-stream")
-	request.Header.Set("Authorization", "Bearer "+connection.Relay.Ticket)
+	request.Header.Set("Authorization", "Bearer "+connection.Relay.ConnectionTicket)
 	if accept != "" {
 		request.Header.Set("Accept", "application/x-ndjson")
 	}
@@ -164,7 +167,7 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection worksp
 		outer.Body.Close()
 		return nil, errors.New("Relay returned invalid response metadata encoding")
 	}
-	headBytes, err := openRelayFrame(relayKey(connection.Access.Token), "node-http-start", 0, sealedHead)
+	headBytes, err := openRelayFrame(key, "node-http-start", 0, sealedHead)
 	if err != nil {
 		outer.Body.Close()
 		return nil, err
@@ -181,7 +184,7 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection worksp
 	return &runtimeHTTPResponse{
 		StatusCode: head.Status, ContentType: contentType, Route: "relay",
 		Body: &relayResponseBody{
-			outer: outer.Body, reader: reader, key: relayKey(connection.Access.Token),
+			outer: outer.Body, reader: reader, key: key,
 		},
 	}, nil
 }
@@ -190,10 +193,9 @@ func requireRuntimeSuccess(response *runtimeHTTPResponse) error {
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
 		return nil
 	}
-	body, _ := io.ReadAll(io.LimitReader(response.Body, maximumRuntimeErrorBytes+1))
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maximumRuntimeErrorBytes+1))
 	return &RuntimeHTTPError{
 		Route: response.Route, Status: response.StatusCode,
-		Detail: strings.TrimSpace(string(body[:min(len(body), maximumRuntimeErrorBytes)])),
 	}
 }
 
@@ -201,9 +203,13 @@ func validateRuntimeRequest(method, requestPath string) error {
 	if method != http.MethodGet && method != http.MethodPost && method != http.MethodPut && method != http.MethodDelete {
 		return errors.New("Runtime HTTP method is not allowed")
 	}
+	if strings.ContainsAny(requestPath, "#\\\r\n") {
+		return errors.New("Runtime request path is outside the versioned Praxis API")
+	}
 	parsed, err := url.ParseRequestURI(requestPath)
-	if err != nil || !strings.HasPrefix(parsed.Path, "/domainry/v1/") || strings.HasPrefix(parsed.Path, "//") || parsed.Fragment != "" {
-		return errors.New("Runtime request path is outside the versioned Domainry API")
+	if err != nil || !strings.HasPrefix(parsed.Path, "/praxis/v1/") || strings.HasPrefix(parsed.Path, "//") ||
+		strings.Contains(parsed.Path, "//") || parsed.Fragment != "" || hasDotPathSegment(parsed.Path) {
+		return errors.New("Runtime request path is outside the versioned Praxis API")
 	}
 	return nil
 }
@@ -222,7 +228,7 @@ func runtimeURL(base, requestPath string) (string, error) {
 	return endpoint.String(), nil
 }
 
-func relayProxyURL(connection workspaceConnection) (string, error) {
+func relayProxyURL(connection protocol.WorkspaceConnection) (string, error) {
 	if connection.Relay == nil {
 		return "", errors.New("Workspace Runtime Relay access is unavailable")
 	}
@@ -231,7 +237,7 @@ func relayProxyURL(connection workspaceConnection) (string, error) {
 		return "", err
 	}
 	endpoint.Path = path.Join(strings.TrimSuffix(endpoint.Path, "/"), "v1/proxy",
-		connection.WorkspaceID, connection.NodeID, connection.RuntimeID)
+		string(connection.WorkspaceID), string(connection.NodeID), string(connection.RuntimeID))
 	return endpoint.String(), nil
 }
 
@@ -278,7 +284,6 @@ type relayHTTPStreamFrame struct {
 type relayHTTPStreamFrameData struct {
 	Payload  string `json:"payload,omitempty"`
 	Sequence uint64 `json:"sequence,omitempty"`
-	Reason   string `json:"reason,omitempty"`
 }
 
 type relayResponseBody struct {
@@ -323,10 +328,7 @@ func (body *relayResponseBody) Read(target []byte) (int, error) {
 		case "end":
 			body.done = true
 		case "error":
-			if frame.Data == nil {
-				return 0, errors.New("Relay Runtime request failed")
-			}
-			return 0, fmt.Errorf("Relay Runtime request failed: %s", frame.Data.Reason)
+			return 0, errors.New("Relay Runtime request failed")
 		default:
 			return 0, errors.New("Relay returned an unexpected HTTP stream frame")
 		}
@@ -364,13 +366,9 @@ func (failure *RuntimeConnectionError) Unwrap() error {
 type RuntimeHTTPError struct {
 	Route  string
 	Status int
-	Detail string
 }
 
 func (failure *RuntimeHTTPError) Error() string {
-	if failure.Detail != "" {
-		return fmt.Sprintf("Workspace Runtime request through %s route failed with HTTP status %d: %s", failure.Route, failure.Status, failure.Detail)
-	}
 	return fmt.Sprintf("Workspace Runtime request through %s route failed with HTTP status %d", failure.Route, failure.Status)
 }
 
