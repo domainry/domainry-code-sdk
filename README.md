@@ -23,6 +23,7 @@ Callers must construct a `Client` with explicit, validated configuration:
    `GetWorkspace`, `StartWorkspace`, `StopWorkspace`, `SleepWorkspace`, `ResumeWorkspace`, and `ExecuteWorkspaceCommand` call `POST /api/control-service/v1/resource-delegations/workspaces/{workspaceID}/commands` with the delegated Bearer token and shared `github.com/domainry/praxis-protocol/go/v9` DTOs. Mutating commands carry their idempotency key in `WorkspaceIdentityCommand.CommandID` and never send ambient browser/identity headers.
 3. **Runtime HTTP (`/praxis/v1/...` & `praxis-relay-http-v1`)**:
    When a `WorkspaceAccessProvider` supplies a validated `protocol.WorkspaceConnection` for the verified ready Workspace, `NewSession`, `Prompt`, `Steer`, `Stop`, `GetRun`, `LoadSession`, and `GetExecutionEvidence` communicate directly with the Workspace Runtime or fall back to AES-256-GCM sealed `praxis-relay-http-v1` Relay framing. Without a `WorkspaceAccessProvider`, Runtime calls fail closed with `ErrDelegatedWorkspaceAccessUnavailable`.
+   For Relay, the provider must request a ticket bound to `DelegatedAccess.RelayProofKeyThumbprint` and return Control's full HTTPS route URL. The SDK signs each POST with its client-local Ed25519 key. Pool nodes use only the encrypted Relay path and require the `praxis-node://member` marker. Run `scripts/test-member-relay.sh` with sibling Node and Relay checkouts for a loopback transport test using temporary tickets and a fixture Runtime.
 
 ## Security Guarantees
 

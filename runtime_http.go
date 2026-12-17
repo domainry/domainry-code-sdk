@@ -67,6 +67,12 @@ func (client *Client) runtimeRequest(ctx context.Context, connection protocol.Wo
 	if err := validateRuntimeRequest(method, requestPath); err != nil {
 		return nil, err
 	}
+	if strings.HasPrefix(string(connection.NodeID), "pool-") {
+		if connection.Endpoint != "praxis-node://member" || connection.Relay == nil {
+			return nil, errors.New("Member Runtime requires an encrypted Relay")
+		}
+		return client.relayRuntimeRequest(ctx, connection, method, requestPath, accept, body)
+	}
 	direct, directErr := client.directRuntimeRequest(ctx, connection, method, requestPath, accept, body)
 	if directErr == nil {
 		return direct, nil
@@ -112,6 +118,7 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection protoc
 		return nil, errors.New("Workspace Runtime Relay access is unavailable")
 	}
 	envelope := relayHTTPRequest{
+		Access: connection.Access,
 		Method: method, Path: requestPath, ContentType: nil, Body: nil,
 	}
 	if len(body) != 0 {
@@ -137,6 +144,11 @@ func (client *Client) relayRuntimeRequest(ctx context.Context, connection protoc
 	if err != nil {
 		return nil, err
 	}
+	proof, err := client.relayProof.sign(connection.Relay.ConnectionTicket, endpoint, client.now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("DPoP", proof)
 	request.Header.Set("Content-Type", "application/octet-stream")
 	request.Header.Set("Authorization", "Bearer "+connection.Relay.ConnectionTicket)
 	if accept != "" {
@@ -236,8 +248,12 @@ func relayProxyURL(connection protocol.WorkspaceConnection) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	endpoint.Path = path.Join(strings.TrimSuffix(endpoint.Path, "/"), "v1/proxy",
-		string(connection.WorkspaceID), string(connection.NodeID), string(connection.RuntimeID))
+	scope := connection.Relay.Scope
+	expected := "/v1/routes/" + url.PathEscape(scope.RouteID) + "/nodes/" + url.PathEscape(string(connection.NodeID)) + "/runtimes/" + url.PathEscape(string(connection.RuntimeID))
+	if !scopeIdentifierPattern.MatchString(scope.RouteID) || endpoint.EscapedPath() != expected || endpoint.String() != connection.Relay.Endpoint ||
+		(endpoint.Scheme != "https" && endpoint.Hostname() != "127.0.0.1" && endpoint.Hostname() != "::1") {
+		return "", errors.New("Relay endpoint does not match the authorized route")
+	}
 	return endpoint.String(), nil
 }
 
@@ -265,10 +281,11 @@ func readBoundedLine(reader *bufio.Reader, maximum int) (string, error) {
 }
 
 type relayHTTPRequest struct {
-	Method      string  `json:"method"`
-	Path        string  `json:"path"`
-	ContentType *string `json:"contentType"`
-	Body        *string `json:"body"`
+	Access      protocol.WorkspaceAccess `json:"access"`
+	Method      string                   `json:"method"`
+	Path        string                   `json:"path"`
+	ContentType *string                  `json:"contentType"`
+	Body        *string                  `json:"body"`
 }
 
 type relayHTTPResponseHead struct {

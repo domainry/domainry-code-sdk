@@ -100,17 +100,19 @@ func (function ServiceTokenFunc) ServiceToken(ctx context.Context, request Servi
 }
 
 type DelegatedAccess struct {
-	AccessToken  string
-	TokenType    string
-	ExpiresAt    time.Time
-	DelegationID string
-	TenantID     string
-	UserID       string
-	WorkspaceID  string
-	Audience     string
-	Resource     string
-	Action       string
-	Purpose      Purpose
+	// WorkspaceAccess providers must bind Relay tickets to this public key thumbprint.
+	RelayProofKeyThumbprint string
+	AccessToken             string
+	TokenType               string
+	ExpiresAt               time.Time
+	DelegationID            string
+	TenantID                string
+	UserID                  string
+	WorkspaceID             string
+	Audience                string
+	Resource                string
+	Action                  string
+	Purpose                 Purpose
 }
 
 func (value DelegatedAccess) String() string {
@@ -177,6 +179,7 @@ type Config struct {
 }
 
 type Client struct {
+	relayProof       relayProofSigner
 	identityEndpoint *url.URL
 	controlEndpoint  *url.URL
 	delegationID     string
@@ -223,7 +226,12 @@ func New(config Config) (*Client, error) {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 
+	proof, err := newRelayProofSigner()
+	if err != nil {
+		return nil, err
+	}
 	return &Client{
+		relayProof:       proof,
 		identityEndpoint: identityEndpoint,
 		controlEndpoint:  controlEndpoint,
 		delegationID:     delegationID,
@@ -305,6 +313,7 @@ func (client *Client) serviceAccess(ctx context.Context, workspaceID string) (De
 	if client.workspaceAccess == nil {
 		return DelegatedWorkspaceAccess{}, ErrDelegatedWorkspaceAccessUnavailable
 	}
+	access.RelayProofKeyThumbprint = client.relayProof.thumbprint
 	resolved, err := client.workspaceAccess.WorkspaceAccess(ctx, workspace, access)
 	if err != nil {
 		return DelegatedWorkspaceAccess{}, errors.New("Praxis delegated Workspace Runtime access failed")
@@ -333,7 +342,11 @@ func (client *Client) validateWorkspaceAccess(resolved DelegatedWorkspaceAccess,
 	if workspace.AssignedNodeID != nil && connection.NodeID != *workspace.AssignedNodeID {
 		return errors.New("Runtime connection does not match the assigned Workspace Node")
 	}
-	if _, err := parseServiceEndpoint(connection.Endpoint); err != nil {
+	if strings.HasPrefix(string(connection.NodeID), "pool-") {
+		if connection.Endpoint != "praxis-node://member" || connection.Relay == nil {
+			return errors.New("Member Runtime requires an encrypted Relay")
+		}
+	} else if _, err := parseServiceEndpoint(connection.Endpoint); err != nil {
 		return errors.New("Runtime connection returned an invalid Runtime endpoint")
 	}
 	if string(connection.Access.WorkspaceID) != client.workspaceID || connection.Access.Profile != protocol.WorkspaceAccessClientV1 {
@@ -346,7 +359,7 @@ func (client *Client) validateWorkspaceAccess(resolved DelegatedWorkspaceAccess,
 		return errors.New("Runtime connection returned an invalid admission artifact")
 	}
 	if connection.Relay != nil {
-		if _, err := parseServiceEndpoint(connection.Relay.Endpoint); err != nil {
+		if _, err := relayProxyURL(connection); err != nil {
 			return errors.New("Runtime connection returned an invalid Relay endpoint")
 		}
 		if !validTokenString(connection.Relay.ConnectionTicket) || !validTokenString(connection.Relay.FrameKey) ||

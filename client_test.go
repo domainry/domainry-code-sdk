@@ -427,6 +427,11 @@ func TestDelegatedWorkflowEndToEnd(t *testing.T) {
 }
 
 func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
+	t.Run("fallback", func(t *testing.T) { testDelegatedRelay(t, "node-1") })
+	t.Run("member", func(t *testing.T) { testDelegatedRelay(t, "pool-wire") })
+}
+
+func testDelegatedRelay(t *testing.T, nodeID string) {
 	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
 	const (
 		serviceToken = "relay-svc-token"
@@ -434,7 +439,6 @@ func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
 		relayTicket  = "relay-ticket-1"
 		workspaceID  = "workspace-1"
 		runtimeID    = "runtime-1"
-		nodeID       = "node-1"
 		tenantID     = "tenant-1"
 		userID       = "user-1"
 		delegationID = "delegation-1"
@@ -475,10 +479,15 @@ func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
 
 	closedDirect := httptest.NewServer(http.NotFoundHandler())
 	unreachableDirectURL := closedDirect.URL
+	if nodeID == "pool-wire" {
+		unreachableDirectURL = "praxis-node://member"
+	}
 	closedDirect.Close()
 
+	expectedPath := "/v1/routes/route-1/nodes/" + nodeID + "/runtimes/" + runtimeID
+	var thumbprint atomic.Value
 	relayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		expectedPath := "/v1/proxy/" + workspaceID + "/" + nodeID + "/" + runtimeID
+		checkRelayProof(t, r.Header.Get("DPoP"), thumbprint.Load().(string), relayTicket, "http://"+r.Host+expectedPath, now.Unix())
 		if r.URL.Path != expectedPath {
 			t.Fatalf("unexpected relay path: %s", r.URL.Path)
 		}
@@ -495,8 +504,8 @@ func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
 			t.Fatalf("open relay request: %v", err)
 		}
 		var env relayHTTPRequest
-		if err := json.Unmarshal(plaintext, &env); err != nil || env.Method != http.MethodPost || env.Path != "/praxis/v1/workspaces/"+workspaceID+"/sessions" {
-			t.Fatalf("unexpected relay inner request: %#v err=%v", env, err)
+		if err := json.Unmarshal(plaintext, &env); err != nil || env.Access.WorkspaceID != workspaceID || env.Access.Token != "runtime-token-1" || env.Method != http.MethodPost || env.Path != "/praxis/v1/workspaces/"+workspaceID+"/sessions" {
+			t.Fatal("unexpected scoped relay request")
 		}
 
 		ct := "application/json"
@@ -528,7 +537,8 @@ func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
 		ServiceTokens: ServiceTokenFunc(func(context.Context, ServiceTokenRequest) (ServiceToken, error) {
 			return ServiceToken{AccessToken: serviceToken, ExpiresAt: now.Add(time.Minute)}, nil
 		}),
-		WorkspaceAccess: WorkspaceAccessFunc(func(context.Context, protocol.Workspace, DelegatedAccess) (DelegatedWorkspaceAccess, error) {
+		WorkspaceAccess: WorkspaceAccessFunc(func(_ context.Context, _ protocol.Workspace, grant DelegatedAccess) (DelegatedWorkspaceAccess, error) {
+			thumbprint.Store(grant.RelayProofKeyThumbprint)
 			return DelegatedWorkspaceAccess{
 				Connection: protocol.WorkspaceConnection{
 					WorkspaceID: protocol.WorkspaceID(workspaceID),
@@ -542,7 +552,7 @@ func TestDelegatedRelayFallbackEndToEnd(t *testing.T) {
 						ExpiresAt:   protocol.UnixMillis(now.Add(5 * time.Minute).UnixMilli()),
 					},
 					Relay: &protocol.RelayClientProxyAccess{
-						Endpoint:         relayServer.URL,
+						Endpoint:         relayServer.URL + expectedPath,
 						ConnectionTicket: relayTicket,
 						FrameKey:         frameKey,
 						ExpiresAt:        protocol.UnixMillis(now.Add(5 * time.Minute).UnixMilli()),
@@ -945,11 +955,12 @@ func TestWorkspaceAccessValidationRejectsMismatchAndExpiredCredentials(t *testin
 					ExpiresAt:   protocol.UnixMillis(now.Add(time.Minute).UnixMilli()),
 				},
 				Relay: &protocol.RelayClientProxyAccess{
-					Endpoint:         "https://relay.example.com",
+					Endpoint:         "https://relay.example.com/v1/routes/route-1/nodes/node-1/runtimes/runtime-1",
 					ConnectionTicket: "ticket-1",
 					FrameKey:         "frame-key-1",
 					ExpiresAt:        protocol.UnixMillis(now.Add(time.Minute).UnixMilli()),
 					Scope: protocol.RelayRouteScope{
+						RouteID:   "route-1",
 						TenantID:  "tenant-1",
 						UserID:    "user-1",
 						RuntimeID: "runtime-1",
@@ -976,6 +987,11 @@ func TestWorkspaceAccessValidationRejectsMismatchAndExpiredCredentials(t *testin
 			a.Connection.Access.ExpiresAt = protocol.UnixMillis(now.Add(-time.Second).UnixMilli())
 		}},
 		{"wrong access workspace", func(a *DelegatedWorkspaceAccess) { a.Connection.Access.WorkspaceID = "workspace-other" }},
+		{"wrong relay route", func(a *DelegatedWorkspaceAccess) { a.Connection.Relay.Scope.RouteID = "different" }},
+		{"origin without route", func(a *DelegatedWorkspaceAccess) { a.Connection.Relay.Endpoint = "https://relay.example.com" }},
+		{"remote cleartext relay", func(a *DelegatedWorkspaceAccess) {
+			a.Connection.Relay.Endpoint = strings.Replace(a.Connection.Relay.Endpoint, "https:", "http:", 1)
+		}},
 		{"wrong relay tenant scope", func(a *DelegatedWorkspaceAccess) { a.Connection.Relay.Scope.TenantID = "tenant-other" }},
 		{"wrong relay user scope", func(a *DelegatedWorkspaceAccess) { a.Connection.Relay.Scope.UserID = "user-other" }},
 		{"expired relay access", func(a *DelegatedWorkspaceAccess) { a.Connection.Relay.ExpiresAt = protocol.UnixMillis(now.UnixMilli()) }},
@@ -1205,4 +1221,36 @@ func writeNDJSON(w io.Writer, value any) {
 	encoded, _ := json.Marshal(value)
 	_, _ = w.Write(encoded)
 	_, _ = w.Write([]byte("\n"))
+}
+
+func checkRelayProof(t *testing.T, proof, thumbprint, ticket, target string, now int64) {
+	t.Helper()
+	parts := strings.Split(proof, ".")
+	if len(parts) != 3 {
+		t.Error("missing relay proof")
+		return
+	}
+	decode := base64.RawURLEncoding.DecodeString
+	header, _ := decode(parts[0])
+	payload, _ := decode(parts[1])
+	sig, _ := decode(parts[2])
+	var h struct {
+		Alg, Typ string
+		Jwk      json.RawMessage
+	}
+	var k struct{ Kty, Crv, X string }
+	var p struct {
+		Htm, Htu, Ath, Jti string
+		Iat                int64
+	}
+	if json.Unmarshal(header, &h) != nil || json.Unmarshal(h.Jwk, &k) != nil || json.Unmarshal(payload, &p) != nil ||
+		h.Alg != "EdDSA" || h.Typ != "dpop+jwt" || k.Kty != "OKP" || k.Crv != "Ed25519" || proofDigest(string(h.Jwk)) != thumbprint ||
+		p.Htm != "POST" || p.Htu != target || p.Ath != proofDigest(ticket) || p.Iat != now || p.Jti == "" {
+		t.Error("invalid relay proof binding")
+		return
+	}
+	pub, _ := decode(k.X)
+	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+		t.Error("invalid relay signature")
+	}
 }
