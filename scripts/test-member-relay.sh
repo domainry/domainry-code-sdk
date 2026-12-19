@@ -22,4 +22,23 @@ PRAXIS_RELAY_BIN=$(binary praxis-relay)
 PRAXIS_NODE_TEST=$(binary praxis-node)
 export PRAXIS_RELAY_BIN PRAXIS_NODE_TEST
 test -x "$PRAXIS_RELAY_BIN" && test -x "$PRAXIS_NODE_TEST" || exit 1
+if [ -n "${PRAXIS_DECK_WIRE_TEST:-}" ]; then
+  : "${PRAXIS_TEST_CODEX_CONTAINER:?set the local Praxis runtime container name}"
+  test -f "$PRAXIS_DECK_WIRE_TEST"
+  dir=$(mktemp -d)
+  trap 'rm -f "$artifacts" "$dir/sdk.test" "$dir/control.test" "$dir/result"; rmdir "$dir"' EXIT
+  export PRAXIS_SDK_TEST="$dir/sdk.test"
+  go test -c -o "$PRAXIS_SDK_TEST" .
+  export PRAXIS_DECK_CONTROL_TEST="$dir/control.test"
+  (cd ../praxis-control/backend && go test -c -o "$PRAXIS_DECK_CONTROL_TEST" ./internal/composition/relayconnections)
+  cd ../praxis-code
+  if ! GOOSE_DISABLE_KEYRING=1 CARGO_PROFILE_TEST_DEBUG=0 cargo +1.99.0 test --locked -p goose --no-default-features --features rustls-tls,acp-http,otel --lib -j4 -- --ignored --exact acp::transport::deck_wire::deck_member_wire --nocapture >"$dir/result" 2>&1; then
+    cat "$dir/result"
+    exit 1
+  fi
+  cat "$dir/result"
+  grep -q 'test acp::transport::deck_wire::deck_member_wire ... ok' "$dir/result"
+  grep -q 'Verdent browser -> Relay -> Node verified' "$dir/result"
+  exit 0
+fi
 go test -race -count=1 -v -run '^TestMemberRelayWire$' .

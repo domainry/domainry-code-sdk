@@ -173,11 +173,51 @@ func TestMemberRelayWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var finishDeck func(*Client, string)
+	if deck := os.Getenv("PRAXIS_DECK_WIRE_TEST"); deck != "" {
+		if controlled || live.Endpoint == "" {
+			t.Fatal("Deck test requires local fixture issuer and Code endpoint")
+		}
+		thumb, send := startDeckWire(t, ctx, deck, origin)
+		input, err := json.Marshal(map[string]any{"origin": origin, "nodeKey": encode(nodePub), "nodeProof": nodeThumb, "sdkProof": proof.thumbprint, "browserProof": thumb, "parent": parent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		control := exec.CommandContext(ctx, os.Getenv("PRAXIS_DECK_CONTROL_TEST"), "-test.run", "^TestDeckWorkspaceWire$")
+		control.Stdin = bytes.NewReader(input)
+		output, err := control.Output()
+		var grants struct {
+			SDK, Browser protocol.WorkspaceConnection
+			NodeEndpoint string
+		}
+		if err != nil || json.NewDecoder(bytes.NewReader(output)).Decode(&grants) != nil || grants.SDK.Relay == nil || grants.Browser.Relay == nil {
+			t.Fatalf("Control Deck grant exchange failed: %v", err)
+		}
+		connection = grants.SDK
+		scope = connection.Relay.Scope
+		nodeEndpoint = grants.NodeEndpoint
+		nodeTicket = ticket("relay_node_tunnel", nodeThumb)
+		connection.Relay.ConnectionTicket = ticket("relay_client_proxy", proof.thumbprint)
+		grants.Browser.Relay.ConnectionTicket = ticket("relay_client_proxy", thumb)
+		finishDeck = func(client *Client, path string) {
+			// Both connections target the same route. A different holder must still be rejected.
+			response, err := client.runtimeRequest(ctx, grants.Browser, http.MethodGet, path, "", nil)
+			if response != nil {
+				response.Body.Close()
+			}
+			var rejected *RuntimeConnectionError
+			if !errors.As(err, &rejected) || rejected.Status != 401 {
+				t.Fatal("browser ticket not bound to its own key")
+			}
+			t.Log("SDK proof with browser ticket rejected (401)")
+			send(grants.Browser)
+		}
+	}
 	frameKey, err := protocol.DeriveRelayFrameKey(parent, scope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if controlled {
+	if controlled || finishDeck != nil {
 		if connection.NodeID != "pool-wire" || connection.RuntimeID != "runtime-a" || connection.WorkspaceID != workspace || connection.Relay.FrameKey != frameKey || connection.Access.Token != grant.Token || !strings.HasPrefix(connection.Relay.Endpoint, origin+"/") || !strings.HasPrefix(nodeEndpoint, "ws://"+addr+"/") {
 			t.Fatal("Control returned an inconsistent workspace connection")
 		}
@@ -330,6 +370,9 @@ func TestMemberRelayWire(t *testing.T) {
 			t.Log("signed Guard prompt accepted")
 		}
 	}
+	if finishDeck != nil {
+		finishDeck(client, path)
+	}
 	client.relayProof, err = newRelayProofSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -340,4 +383,42 @@ func TestMemberRelayWire(t *testing.T) {
 		t.Fatalf("wrong proof result %v, hits %d", err, hits.Load())
 	}
 	t.Log("wrong signing key and cross-workspace path rejected before Runtime")
+}
+
+func startDeckWire(t *testing.T, ctx context.Context, script, origin string) (string, func(protocol.WorkspaceConnection)) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "node", script, origin)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			in.Close()
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	var thumb string
+	if json.NewDecoder(io.LimitReader(out, 1024)).Decode(&thumb) != nil || len(thumb) != 43 {
+		t.Fatal("invalid browser proof key")
+	}
+	return thumb, func(connection protocol.WorkspaceConnection) {
+		if err := json.NewEncoder(in).Encode(connection); err != nil {
+			t.Fatal(err)
+		}
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatal("Deck Relay exchange failed", err)
+		}
+		t.Log("Verdent browser -> Relay -> Node verified sidebar, native models and login status")
+	}
 }
